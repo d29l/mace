@@ -23,6 +23,7 @@ pub mod settings;
 pub mod supervisor;
 pub mod ui;
 pub mod upgrade;
+pub mod worker;
 
 #[cfg(test)]
 pub mod testenv;
