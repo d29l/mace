@@ -23,6 +23,27 @@ const QUIT: &str = "applicationWillTerminate";
 const FINISHING: &str = "launchFinalizeUpdate";
 const SHUTDOWN: &str = "[FLog::SingleSurfaceApp] shutDown";
 
+/// How Rosemary crashed, if its output says it did.
+#[derive(Debug, PartialEq)]
+pub enum Crash {
+    /// Roblox used something this Rosemary doesn't have (class and method).
+    Missing(String),
+    /// Anything else (the signal).
+    Fault(String),
+}
+
+pub fn crash(output: &str) -> Option<Crash> {
+    let fault = FAULT.captures(output)?;
+    Some(match SELECTOR.captures(output) {
+        Some(s) => Crash::Missing(format!("{} {}", &s[1], &s[2])),
+        None => Crash::Fault(fault[1].to_string()),
+    })
+}
+
+/// What to do about a Rosemary that's behind Roblox.
+pub const OLD_ROSEMARY: &str = "This Rosemary is too old for the current Roblox. Update it in Butter, and choose the new one \
+                                in Mace Settings";
+
 fn modified(path: &PathBuf) -> SystemTime {
     path.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
 }
@@ -107,6 +128,9 @@ pub fn diagnose(account: &Account, live: bool) -> Vec<String> {
     if let (Some(fault), false) = (FAULT.captures(&tail), live) {
         let detail = SELECTOR.captures(&tail).map_or(String::new(), |s| format!(" after {} {}", &s[1], &s[2]));
         found.push(format!("Rosemary reported a {} fault{detail} (in {}).", &fault[1], launch_log.display()));
+        if !detail.is_empty() {
+            found.push(format!("{OLD_ROSEMARY}."));
+        }
     }
     if let Some(have) = have {
         if !version.is_empty() && !have.starts_with(&version) && !live {
@@ -184,6 +208,15 @@ mod tests {
         std::fs::write(account.logs().join("0.747.0.7471481_20261115T200000Z_Player_abcde_last.log"),
                        format!("{} [FLog::Output] ! Joining game '11111111-2222-4333-8444-555555555555' place 1818 at 10.0.0.1\n", stamp(1.0))).unwrap();
         assert!(diagnose(&account, false)[0].contains("joined place 1818"));
+    }
+
+    #[test]
+    fn crashes_are_told_apart() {
+        assert_eq!(crash("rosemary: objc: unrecognized selector sent to instance of RosemaryMTLCommandBuffer: \
+                          presentDrawable:afterMinimumDuration:\nrosemary: fault: SIGABRT at 0x0\n"),
+                   Some(Crash::Missing("RosemaryMTLCommandBuffer presentDrawable:afterMinimumDuration:".into())));
+        assert_eq!(crash("rosemary: fault: SIGSEGV at 0x10\n"), Some(Crash::Fault("SIGSEGV".into())));
+        assert_eq!(crash("an ordinary line\n"), None);
     }
 
     #[test]

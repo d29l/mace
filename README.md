@@ -45,7 +45,7 @@ prefix, so you can play on several of them at the same time.
 ## Requirements
 
 - An x86-64 Linux system with a Vulkan driver
-- [Rosemary](https://github.com/microlift/rosemary), installed through
+- [Rosemary](https://github.com/microlift/rosemary) 0.6.0 or newer, installed through
   [Butter](https://github.com/microlift/butter)
 - GTK 4 and libadwaita 1.5+ (and Rust, only to build Mace yourself)
 

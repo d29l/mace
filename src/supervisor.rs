@@ -23,6 +23,7 @@ use serde_json::{Map, Value, json};
 
 use crate::accounts::{self, Account};
 use crate::builds::{self, Build};
+use crate::doctor::{self, Crash};
 use crate::servers::unix_time;
 use crate::settings::{self, Settings};
 use crate::{fsutil, launch, paths, processes, servers};
@@ -263,6 +264,21 @@ enum Outcome {
     Updated,
     /// The client quit before it showed a window, without an updater.
     Vanished,
+    /// Rosemary crashed before the client showed a window.
+    Crashed(Crash),
+}
+
+/// A roblox.com link signs in with a ticket that works once, and the client
+/// uses it before its window is up: started again with it, Roblox only says
+/// "An error was encountered during authentication".
+fn works_once(url: Option<&str>) -> bool {
+    url.is_some_and(|u| u.starts_with("roblox-player:") && u.contains("gameinfo:"))
+}
+
+/// What was added to a log since it was `from` bytes long (at most its last 256 KiB).
+fn added_since(log: &Path, from: u64) -> String {
+    let size = log.metadata().map_or(0, |m| m.len());
+    servers::read_tail(log, size.saturating_sub(from).min(256 << 10))
 }
 
 /// After the client quits without a window, how long its updater may take to
@@ -335,8 +351,9 @@ fn run_client(account: &Account, bundle: &Path, url: Option<&str>, config: &Sett
         .stderr(writer)
         .spawn()?;
     let log_path = paths::logs().join(format!("{}.log", account.id));
-    let id = account.id.clone();
-    let pumping = std::thread::spawn(move || pump(reader, &log_path, &id));
+    let logged = log_path.metadata().map_or(0, |m| m.len());
+    let (id, pump_to) = (account.id.clone(), log_path.clone());
+    let pumping = std::thread::spawn(move || pump(reader, &pump_to, &id));
     report.set("starting", "Starting Roblox", None);
     let (mut updated, mut shown) = (false, false);
     while child.try_wait()?.is_none() && clock.elapsed() < WINDOW_TIMEOUT && !shown {
@@ -375,7 +392,7 @@ fn run_client(account: &Account, bundle: &Path, url: Option<&str>, config: &Sett
     } else if shown {
         Outcome::Played
     } else {
-        Outcome::Vanished
+        doctor::crash(&added_since(&log_path, logged)).map_or(Outcome::Vanished, Outcome::Crashed)
     })
 }
 
@@ -400,7 +417,7 @@ pub fn run(account_id: &str, url: Option<&str>) -> i32 {
     // the in-game panel asks this process what to show, for as long as the account runs
     let _panel = crate::panel::Server::start(&account);
     open_loading_window(&account.id, &config);
-    if url.is_some_and(|u| u.starts_with("roblox-player:") && u.contains("gameinfo:")) {
+    if works_once(url) {
         let (who, since) = (account.clone(), unix_time());
         std::thread::spawn(move || learn_browser_user(who, since));
     }
@@ -431,6 +448,17 @@ pub fn run(account_id: &str, url: Option<&str>) -> i32 {
             report.set("done", "", None);
             let _ = std::fs::remove_file(status_dir().join(format!("{}.json", account.id)));
             return 0;
+        }
+        match &outcome {
+            // it would crash the same way every time
+            Outcome::Crashed(Crash::Missing(what)) => {
+                note(&account, &format!("Rosemary has no {what}"));
+                return fail(doctor::OLD_ROSEMARY);
+            }
+            Outcome::Crashed(_) if works_once(url) => {
+                return fail("Roblox crashed while starting. Press Play on roblox.com again");
+            }
+            _ => {}
         }
         if attempt == ATTEMPTS {
             break;
@@ -663,6 +691,26 @@ exit 0
         let status = read_status("main");
         assert_eq!(status["state"], "failed"); // the loading window says so
         assert!(status["message"].as_str().unwrap().contains("closed before its window"));
+    }
+
+    /// Seen on 2026-12-21: the client crashed after using the link's ticket,
+    /// and started again with it could only fail to sign in.
+    #[test]
+    fn a_crash_is_not_retried_when_that_cant_help() {
+        let ticket = "roblox-player:1+launchmode:play+gameinfo:abc+placelauncherurl:x";
+        let place = "roblox://experiences/start?placeId=1818";
+        let missing = "rosemary: objc: unrecognized selector sent to instance of RosemaryMTLCommandBuffer: \
+                       presentDrawable:afterMinimumDuration:";
+        for (says, url, starts, message) in [(missing, place, 1, "too old"), ("", ticket, 1, "Press Play"),
+                                             ("", place, 2, "closed before its window")] {
+            let home = TempHome::new();
+            let (state, account, _) = fake_setup(&home, &format!(
+                "#!/bin/bash\necho \"$2 $4\" >> \"$FAKE_STATE/calls\"\necho '{says}'\necho 'rosemary: fault: SIGABRT at 0x0'\nexit 1\n"));
+            let (code, calls) = run_fake(&state, &account, url);
+            assert_eq!((code, calls.len()), (1, starts), "{message}");
+            let status = read_status("main");
+            assert!(status["message"].as_str().unwrap().contains(message), "{status:?}");
+        }
     }
 
     /// The server moved the account to another channel mid-game, and the client
