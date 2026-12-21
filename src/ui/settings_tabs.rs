@@ -223,12 +223,12 @@ impl GlobalSettings {
         let group = adw::PreferencesGroup::builder().title("Rosemary").build();
         page.add(&group);
         let runners = runner::butter_runners();
-        let mut choices = vec![("auto".to_string(), "Newest".to_string())];
+        let mut choices = vec![("auto".to_string(), "Automatic".to_string())];
         choices.extend(runners.iter().map(|r| (r.path.to_string_lossy().into_owned(), r.name.clone())));
         if !choices.iter().any(|(v, _)| *v == s.rosemary) {
             choices.push((s.rosemary.clone(), s.rosemary.clone()));
         }
-        let runner = combo("Runner", &choices, &s.rosemary, if runners.is_empty() { "No Butter runners found" } else { "" });
+        let runner = combo("Runner", &choices, &s.rosemary, "Automatic: Mace installs and updates it");
         let decorations = pairs(&[("server", "Your desktop's"), ("client", "Mac style")]);
         let menus = pairs(&[("none", "Hidden"), ("strip", "Under the title bar"), ("titlebar", "In the title bar")]);
         let deco = combo("Title bar", &decorations, &s.decorations, "");

@@ -69,6 +69,7 @@ pub fn bar(window: &adw::ApplicationWindow, toast: impl Fn(&str) + 'static) -> a
         }
     });
     check(&banner, &state);
+    background(crate::rosemary::keep_up, |_| {});
     let weak = banner.downgrade();
     glib::timeout_add_seconds_local(upgrade::EVERY.as_secs() as u32, move || match weak.upgrade() {
         Some(banner) => {

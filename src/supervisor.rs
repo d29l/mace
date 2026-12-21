@@ -10,6 +10,8 @@
 //!   channel since Mace last looked), the updater is stopped before it shows
 //!   up, the version Roblox asked for is installed by Mace, and Roblox is
 //!   started again with the same link, so the game you tried to join opens.
+//! - A missing Rosemary is installed first, and one that crashes before Roblox's
+//!   window is replaced when there's one that may do better (`rosemary`).
 //! - It stays until the client quits, since the client writes into its pipe.
 
 use std::io::{BufRead, BufReader, Write};
@@ -26,7 +28,7 @@ use crate::builds::{self, Build};
 use crate::doctor::{self, Crash};
 use crate::servers::unix_time;
 use crate::settings::{self, Settings};
-use crate::{fsutil, launch, paths, processes, servers};
+use crate::{fsutil, launch, paths, processes, rosemary, runner, servers};
 
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(120);
 // what the client logs when it hands over to its updater: a new version, or
@@ -134,11 +136,18 @@ impl Reporter {
 
     fn download(&self, version: String) -> impl FnMut(u64, u64) {
         let report = self.clone();
-        move |done, total| {
-            let share = (total > 0).then(|| done as f64 / total as f64);
-            report.update(&[("size", json!([done, total]))]);
-            report.set("downloading", &format!("Downloading Roblox {version}"), share);
-        }
+        move |done, total| report.downloading(&format!("Roblox {version}"), done, total)
+    }
+
+    fn rosemary(&self) -> impl FnMut(&str, u64, u64) {
+        let report = self.clone();
+        move |version, done, total| report.downloading(&format!("Rosemary {version}"), done, total)
+    }
+
+    fn downloading(&self, what: &str, done: u64, total: u64) {
+        let share = (total > 0).then(|| done as f64 / total as f64);
+        self.update(&[("size", json!([done, total]))]);
+        self.set("downloading", &format!("Downloading {what}"), share);
     }
 }
 
@@ -331,6 +340,7 @@ pub fn note_for(account_id: &str, text: &str) {
 fn run_client(account: &Account, bundle: &Path, url: Option<&str>, config: &Settings, report: &Reporter)
               -> anyhow::Result<Outcome> {
     let (argv, env) = launch::command(account, bundle, url, config)?;
+    let program = argv.iter().map(PathBuf::from).find(|a| a.ends_with("rosemary")).unwrap_or_default();
     std::fs::create_dir_all(paths::logs())?;
     // a client started next to an earlier one's leftovers can't be handed links later
     let cleared = processes::clear_leftovers(account, &crate::accounts::accounts());
@@ -371,6 +381,7 @@ fn run_client(account: &Account, bundle: &Path, url: Option<&str>, config: &Sett
         std::thread::sleep(Duration::from_millis(300));
     }
     if shown {
+        rosemary::worked(&program);
         watch_session(account, &mut child)?;
     }
     if !shown && !updated && child.try_wait()?.is_none() {
@@ -427,6 +438,10 @@ pub fn run(account_id: &str, url: Option<&str>) -> i32 {
         notify(&account.id, &format!("{} didn't start", account.name()), message, !config.loading_screen);
         1
     };
+    let choice = config.for_account(&account.id).rosemary;
+    if let Err(error) = rosemary::ensure(&choice, &mut report.rosemary()) {
+        return fail(&last_line(&error));
+    }
     let mut build: Option<Build> = None;
     let mut retried = false;
     for attempt in 1..=ATTEMPTS {
@@ -440,6 +455,7 @@ pub fn run(account_id: &str, url: Option<&str>) -> i32 {
             Ok(bundle) => bundle,
             Err(error) => return fail(&last_line(&error)),
         };
+        let used = runner::find(&choice).unwrap_or_default();
         let outcome = match run_client(&account, &bundle, url, &config, &report) {
             Ok(outcome) => outcome,
             Err(error) => return fail(&last_line(&error)),
@@ -447,18 +463,32 @@ pub fn run(account_id: &str, url: Option<&str>) -> i32 {
         if outcome == Outcome::Played {
             report.set("done", "", None);
             let _ = std::fs::remove_file(status_dir().join(format!("{}.json", account.id)));
+            if rosemary::is_auto(&choice) && !cfg!(test) {
+                // now that the game is over, the next Rosemary can be downloaded
+                let _ = launch::spawn_detached(&[launch::mace_exe().to_string_lossy().into_owned(), "keep-up".into()], None, None);
+            }
             return 0;
         }
-        match &outcome {
-            // it would crash the same way every time
-            Outcome::Crashed(Crash::Missing(what)) => {
+        if let Outcome::Crashed(crash) = &outcome {
+            let missing = matches!(crash, Crash::Missing(_));
+            if let Crash::Missing(what) = crash {
                 note(&account, &format!("Rosemary has no {what}"));
-                return fail(doctor::OLD_ROSEMARY);
             }
-            Outcome::Crashed(_) if works_once(url) => {
+            if rosemary::is_auto(&choice)
+                && let Some(other) = rosemary::recover(&used, missing, &mut report.rosemary())
+            {
+                note(&account, &format!("that Rosemary crashed; using {} instead", other.name));
+                if works_once(url) {
+                    return fail("Rosemary had to be changed. Press Play on roblox.com again");
+                }
+                continue;
+            }
+            if missing {
+                return fail(doctor::old_rosemary(&choice)); // it would crash the same way every time
+            }
+            if works_once(url) {
                 return fail("Roblox crashed while starting. Press Play on roblox.com again");
             }
-            _ => {}
         }
         if attempt == ATTEMPTS {
             break;
@@ -711,6 +741,33 @@ exit 0
             let status = read_status("main");
             assert!(status["message"].as_str().unwrap().contains(message), "{status:?}");
         }
+    }
+
+    /// From nothing: Rosemary is installed; Roblox outgrows it, so it's updated; the update is broken, so it's taken back.
+    #[test]
+    fn rosemary_is_looked_after() {
+        use crate::rosemary::tests::offer;
+        let home = TempHome::new();
+        let (state, account, _) = fake_setup(&home, "");
+        settings::save(&Settings::from_stored(&json!({"rosemary": "auto", "gamemode": false, "cpu_cores": "",
+                                                      "loading_screen": false}))).unwrap();
+        let call = |v: &str| format!("echo \"{v} $4\" >> \"$FAKE_STATE/calls\"\n");
+        let missing = "echo 'rosemary: objc: unrecognized selector sent to instance of X: y:'\necho 'rosemary: fault: SIGABRT at 0x0'\nexit 1";
+        let place = "roblox://experiences/start?placeId=1818";
+        // run_fake sets MACE_OFFLINE, which would keep Rosemary's file from being asked for too: it's read ahead of time
+        let offer = |version: &str, script: String| {
+            offer(version, version, &script);
+            crate::rosemary::tests::ask_now();
+        };
+        offer("1.0.0", call("1.0.0") + "sleep 0.8");
+        assert_eq!(run_fake(&state, &account, place).0, 0);
+        offer("1.1.0", call("1.1.0") + missing);
+        crate::rosemary::update(false, &mut |_, _, _| {}).unwrap();
+        let (code, calls) = run_fake(&state, &account, place);
+        assert_eq!(code, 0);
+        assert_eq!(calls, [format!("1.0.0 {place}"), format!("1.1.0 {place}"), format!("1.0.0 {place}")]);
+        let log = std::fs::read_to_string(paths::logs().join("main.log")).unwrap();
+        assert!(log.contains("using Rosemary 1.0.0 instead"), "{log}");
     }
 
     /// The server moved the account to another channel mid-game, and the client

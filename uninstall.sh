@@ -15,7 +15,7 @@ done
 systemctl --user daemon-reload 2>/dev/null || true
 [ -x "$HOME/.local/bin/mace" ] && "$HOME/.local/bin/mace" integrate --undo || true
 rm -f "$HOME/.local/bin/mace"
-rm -rf "$data/mace/app"
+rm -rf "$data/mace/app" "$data/mace/rosemary"
 if [ -n "$purge" ]; then
     rm -rf "$data/mace" "$config/mace" "${XDG_CACHE_HOME:-$HOME/.cache}/mace"
     echo "removed Mace, its accounts' Roblox copies, the prefixes it made, and its settings"

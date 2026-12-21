@@ -1,20 +1,25 @@
-//! Finding Rosemary: the runner chosen in the settings, else the newest one
-//! Butter installed, else one on PATH.
+//! Finding Rosemary: the runner chosen in the settings, else Mace's own (see
+//! `rosemary`) or a newer one Butter installed, else one on PATH.
 
 use std::path::PathBuf;
 
 use anyhow::bail;
 
-use crate::{fsutil, paths};
+use crate::{fsutil, paths, rosemary, upgrade};
 
 #[derive(Clone, Debug)]
 pub struct Runner {
     pub name: String,
     pub path: PathBuf,
+    pub version: Option<String>,
 }
 
-fn butter_dirs() -> [PathBuf; 2] {
-    [paths::data_home().join("butter/runners"), paths::home().join(".var/app/io.github.microlift.butter/data/butter/runners")]
+fn butter_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![paths::data_home().join("butter/runners")];
+    if !cfg!(test) { // tests have a data folder of their own, but not a home
+        dirs.push(paths::home().join(".var/app/io.github.microlift.butter/data/butter/runners"));
+    }
+    dirs
 }
 
 /// `key = "value"` lines of a runner.toml.
@@ -54,15 +59,28 @@ pub fn butter_runners() -> Vec<Runner> {
                     .map_or(0, |d| d.as_secs())
             });
             let name = get("name").unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
-            found.push((installed, Runner { name, path: program }));
+            let version = get("tag").map(|t| t.trim_start_matches('v').to_string());
+            found.push((installed, Runner { name, path: program, version }));
         }
     }
     found.sort_by(|a, b| b.0.cmp(&a.0));
     found.into_iter().map(|(_, r)| r).collect()
 }
 
+/// What "auto" uses, if Mace or Butter installed any.
+pub fn newest() -> Option<Runner> {
+    let butters = butter_runners().into_iter().next();
+    match (rosemary::installed(), butters) {
+        (Some(mine), Some(theirs)) => {
+            let newer = matches!((&theirs.version, &mine.version), (Some(t), Some(m)) if upgrade::is_newer(t, m));
+            Some(if newer { theirs } else { mine })
+        }
+        (mine, theirs) => mine.or(theirs),
+    }
+}
+
 pub fn find(choice: &str) -> anyhow::Result<PathBuf> {
-    if !choice.is_empty() && choice != "auto" {
+    if !rosemary::is_auto(choice) {
         let path = match choice.strip_prefix("~/") {
             Some(rest) => paths::home().join(rest),
             None => PathBuf::from(choice),
@@ -72,11 +90,11 @@ pub fn find(choice: &str) -> anyhow::Result<PathBuf> {
         }
         bail!("the chosen Rosemary is missing: {}", path.display());
     }
-    if let Some(runner) = butter_runners().into_iter().next() {
+    if let Some(runner) = newest() {
         return Ok(runner.path);
     }
     if let Some(path) = fsutil::which("rosemary") {
         return Ok(path);
     }
-    bail!("no Rosemary found: install a runner in Butter")
+    bail!("Rosemary isn't installed: `mace rosemary` installs it")
 }

@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::accounts::{self, Account};
 use crate::servers;
-use crate::{builds, desktop, doctor, launch, migrate, mods, processes, settings, supervisor, upgrade};
+use crate::{builds, desktop, doctor, launch, migrate, mods, processes, rosemary, runner, settings, supervisor, upgrade};
 
 pub const HELP: &str = "mace: macOS Roblox on Linux, with multiple accounts.
 
@@ -28,7 +28,8 @@ pub const HELP: &str = "mace: macOS Roblox on Linux, with multiple accounts.
     mace job [ACCOUNT]            copy the job ID
     mace focus ACCOUNT            focus ACCOUNT's window
     mace mute ACCOUNT [on|off]    mute or unmute (toggles without on/off)
-    mace update [ACCOUNT]         update Mace, then Roblox (every account, or ACCOUNT)
+    mace update [ACCOUNT]         update Mace, Rosemary, then Roblox (every account, or ACCOUNT)
+    mace rosemary                 install or update Rosemary
     mace gc                       delete unused builds
     mace why [ACCOUNT]            explain the last start
     mace migrate                  import from Nutmeg
@@ -370,7 +371,31 @@ fn cmd_update(args: &[String], out: &mut dyn Write) -> anyhow::Result<()> {
             Err(error) => eprintln!("couldn't update Mace: {error:#}"),
         }
     }
+    if let Err(error) = cmd_rosemary(&[], out) {
+        eprintln!("{error:#}");
+    }
     update_roblox(args, out)
+}
+
+/// Mace's Rosemary, unless another is chosen in the settings.
+fn cmd_rosemary(_: &[String], out: &mut dyn Write) -> anyhow::Result<()> {
+    let choice = settings::load().rosemary;
+    if !rosemary::is_auto(&choice) {
+        writeln!(out, "Rosemary: using the one chosen in Mace Settings ({choice})")?;
+        return Ok(());
+    }
+    let mut bar: Option<Box<dyn FnMut(u64, u64)>> = None;
+    let installed = rosemary::update(true, &mut |version, done, total| {
+        bar.get_or_insert_with(|| Box::new(progress_bar(format!("Rosemary {version}"))))(done, total);
+    })?;
+    match installed {
+        Some(version) => writeln!(out, "Rosemary {version} installed; games already running keep the old one")?,
+        None => {
+            let version = runner::newest().and_then(|r| r.version).unwrap_or_default();
+            writeln!(out, "Rosemary {version} is up to date")?;
+        }
+    }
+    Ok(())
 }
 
 /// Roblox for every account, or the one named.
@@ -554,6 +579,7 @@ pub fn command(name: &str) -> Option<CommandFn> {
         "focus" => cmd_focus,
         "mute" => cmd_mute,
         "update" => cmd_update,
+        "rosemary" => cmd_rosemary,
         "gc" => |_, out| {
             let removed = builds::gc(&accounts::accounts());
             if removed.is_empty() { writeln!(out, "nothing to remove")? } else { writeln!(out, "removed: {}", removed.join(", "))? }
@@ -590,6 +616,10 @@ pub fn run(args: &[String]) -> i32 {
         "plugin-host" => {
             let Some(id) = args.get(1) else { return 2 };
             return crate::plugins::host::run(id);
+        }
+        "keep-up" => {
+            rosemary::keep_up();
+            return 0;
         }
         "supervise" => {
             let Some(id) = args.get(1) else { return 2 };

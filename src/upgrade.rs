@@ -246,7 +246,7 @@ fn install_to(release: &Release, bin: &Path, app: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testenv::TempHome;
     use std::io::{BufRead, BufReader, Write};
@@ -267,7 +267,7 @@ mod tests {
 
     /// A web server on a free local port, for the files `make` gives (it gets
     /// the server's address); counts the requests.
-    fn serve(make: impl FnOnce(&str) -> Vec<(String, Vec<u8>)>) -> (String, Arc<AtomicUsize>) {
+    pub fn serve(make: impl FnOnce(&str) -> Vec<(String, Vec<u8>)>) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let files = make(&base);

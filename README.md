@@ -45,8 +45,8 @@ prefix, so you can play on several of them at the same time.
 ## Requirements
 
 - An x86-64 Linux system with a Vulkan driver
-- [Rosemary](https://github.com/microlift/rosemary) 0.6.0 or newer, installed through
-  [Butter](https://github.com/microlift/butter)
+- 1 GB of space for [Rosemary](https://github.com/microlift/rosemary), which
+  Mace downloads the first time it needs it
 - GTK 4 and libadwaita 1.5+ (and Rust, only to build Mace yourself)
 
 On Arch:
@@ -114,8 +114,12 @@ has everything plugins can do.
 
 Mace checks for a new version when it starts, and every hour while it runs.
 When there is one, Mace Settings shows an Update button and your game shows a
-toast. From a terminal, `mace update` installs it and updates Roblox. Games
-that are running keep the old version until they're restarted.
+toast. From a terminal, `mace update` installs it and updates Rosemary and
+Roblox. Games that are running keep the old version until they're restarted.
+
+Rosemary is kept at the version Mace was tested with, and goes back to the one
+before if a new one crashes. To use another, from
+[Butter](https://github.com/microlift/butter) say, choose it in Mace Settings.
 
 A copy installed with `./install.sh --dev` doesn't update itself: run
 `git pull` and `./install.sh --dev` again.

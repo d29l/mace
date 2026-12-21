@@ -9,7 +9,7 @@ use regex::Regex;
 
 use crate::accounts::Account;
 use crate::servers::read_tail;
-use crate::{builds, paths, servers};
+use crate::{builds, paths, rosemary, servers, settings};
 
 static WANTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"version response: \{"version":"([0-9.]+)""#).unwrap());
 static JOINED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"! Joining game '[0-9a-f-]+' place (\d+)").unwrap());
@@ -40,9 +40,14 @@ pub fn crash(output: &str) -> Option<Crash> {
     })
 }
 
-/// What to do about a Rosemary that's behind Roblox.
-pub const OLD_ROSEMARY: &str = "This Rosemary is too old for the current Roblox. Update it in Butter, and choose the new one \
-                                in Mace Settings";
+/// What to do about a Rosemary that's behind Roblox, with this one chosen in the settings.
+pub fn old_rosemary(choice: &str) -> &'static str {
+    if rosemary::is_auto(choice) {
+        "Roblox now needs a newer Rosemary than there is for Mace. It's installed once it's ready; try again later"
+    } else {
+        "The Rosemary chosen in Mace Settings is too old for the current Roblox. Set Runner to Automatic"
+    }
+}
 
 fn modified(path: &PathBuf) -> SystemTime {
     path.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH)
@@ -129,7 +134,7 @@ pub fn diagnose(account: &Account, live: bool) -> Vec<String> {
         let detail = SELECTOR.captures(&tail).map_or(String::new(), |s| format!(" after {} {}", &s[1], &s[2]));
         found.push(format!("Rosemary reported a {} fault{detail} (in {}).", &fault[1], launch_log.display()));
         if !detail.is_empty() {
-            found.push(format!("{OLD_ROSEMARY}."));
+            found.push(format!("{}.", old_rosemary(&settings::load().for_account(&account.id).rosemary)));
         }
     }
     if let Some(have) = have {

@@ -11,7 +11,7 @@ use std::process::Command;
 use anyhow::{anyhow, bail};
 use serde_json::{Map, Value, json};
 
-use crate::{fsutil, paths, runner, settings};
+use crate::{fsutil, paths, rosemary, runner, settings};
 
 pub const MAIN: &str = "main";
 
@@ -192,7 +192,9 @@ pub fn add(label: &str) -> anyhow::Result<Account> {
     let id = free_id(&data);
     let account = Account::new(&id, paths::accounts_dir().join(&id).join("prefix"), label.trim(), true);
     std::fs::create_dir_all(account.folder())?;
-    let program = runner::find(&settings::load().rosemary)?;
+    let choice = settings::load().rosemary;
+    rosemary::ensure(&choice, &mut |_, _, _| {})?;
+    let program = runner::find(&choice)?;
     let output = Command::new(&program)
         .args(["prefix", "create"])
         .arg(&account.prefix)

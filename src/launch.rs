@@ -390,6 +390,12 @@ fn hand_over(account: &Account, argv: &[String], env: &Env) -> anyhow::Result<Ha
     bail!("{}'s Roblox didn't respond. Try again, or restart it", account.name())
 }
 
+/// The `rosemary` to call for a client running as `exe` (Rosemary's libexec/rosemary).
+fn rosemary_of(exe: &Path) -> Option<PathBuf> {
+    let program = exe.ends_with("libexec/rosemary").then(|| exe.parent()?.parent().map(|root| root.join("bin/rosemary")))??;
+    fsutil::is_executable(&program).then_some(program)
+}
+
 /// How a hand-over went.
 #[derive(Debug, PartialEq)]
 enum Handed {
@@ -427,7 +433,14 @@ pub fn start(account: &Account, link: Option<&str>, dry_run: bool, remember: boo
     }
     std::fs::create_dir_all(paths::logs())?;
     if !live.is_empty() {
-        let (argv, env) = command(account, &account.bundle(), url.as_deref(), &config)?;
+        let (mut argv, env) = command(account, &account.bundle(), url.as_deref(), &config)?;
+        // through the Rosemary it runs in, which an update may have replaced since
+        let now = runner::find(&config.for_account(&account.id).rosemary)?;
+        if let Some(its) = live.iter().find_map(|pid| rosemary_of(&std::fs::read_link(format!("/proc/{pid}/exe")).ok()?))
+            && let Some(arg) = argv.iter_mut().find(|a| Path::new(a.as_str()) == now)
+        {
+            *arg = its.to_string_lossy().into_owned();
+        }
         if hand_over(account, &argv, &env)? == Handed::Taken {
             if remember {
                 accounts::set_last_used(account)?;
@@ -475,6 +488,17 @@ mod tests {
     fn a_program_replaced_while_running_is_found_at_its_path() {
         assert_eq!(still_here("/usr/local/bin/mace (deleted)".into()), PathBuf::from("/usr/local/bin/mace"));
         assert_eq!(still_here("/usr/local/bin/mace".into()), PathBuf::from("/usr/local/bin/mace"));
+    }
+
+    #[test]
+    fn a_running_client_is_reached_through_its_own_rosemary() {
+        let home = TempHome::new();
+        let root = home.path().join("1.0.0");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        assert_eq!(rosemary_of(&root.join("libexec/rosemary")), None);
+        std::fs::rename(home.fake_runner("#!/bin/sh\n"), root.join("bin/rosemary")).unwrap();
+        assert_eq!(rosemary_of(&root.join("libexec/rosemary")), Some(root.join("bin/rosemary")));
+        assert_eq!(rosemary_of(Path::new("/usr/bin/bash")), None);
     }
 
     fn setup(home: &TempHome) -> (Account, Account) {

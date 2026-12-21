@@ -15,6 +15,7 @@ pub mod mods;
 pub mod panel;
 pub mod plugins;
 pub mod recent;
+pub mod rosemary;
 pub mod paths;
 pub mod processes;
 pub mod runner;

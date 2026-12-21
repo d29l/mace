@@ -315,7 +315,8 @@ impl Window {
             if answer != "add" {
                 return;
             }
-            me.toast("Setting up…");
+            let ready = crate::runner::find(&crate::settings::load().rosemary).is_ok();
+            me.toast(if ready { "Setting up…" } else { "Installing Rosemary first; this takes a few minutes" });
             let label = entry.text().to_string();
             let weak = Rc::downgrade(&me);
             background(move || accounts::add(&label).map_err(|e| e.to_string()), move |result| {
