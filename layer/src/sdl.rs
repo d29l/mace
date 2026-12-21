@@ -6,7 +6,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::input::{self, Event, Held};
+use crate::input::{self, Event};
 use crate::{guard, note, pace, panel};
 
 type Window = *mut c_void;
@@ -122,7 +122,7 @@ unsafe extern "C" fn filter(_: *mut c_void, event: *mut Event) -> bool {
             }
             return true;
         }
-        // whether the mouse is free (not locked to the game's camera): only then are pinned things clickable
+        // whether the mouse is free (not locked to the game's camera): only then are the panel's things clickable
         if matches!(e.kind(), input::MOUSE_MOTION | input::MOUSE_BUTTON_DOWN | input::MOUSE_BUTTON_UP | input::MOUSE_WHEEL)
             && let Some(s) = get()
         {
@@ -141,7 +141,7 @@ unsafe extern "C" fn filter(_: *mut c_void, event: *mut Event) -> bool {
             _ => {}
         }
         let keep = panel::INPUT.filter(e);
-        // the game never hears it lost focus (it's the only way it learns); keys held were already let go
+        // the game never hears it lost focus (it's the only way it learns)
         keep && !(e.kind() == input::WINDOW_FOCUS_LOST && pace::hides_tab_out())
     });
     IN_FILTER.with(|f| f.set(false));
@@ -177,14 +177,18 @@ fn install_filter(s: &Sdl) {
 
 /// What the main thread did to the mouse for the panel, to undo on close.
 struct Mouse {
-    freed: bool,
+    /// The panel was open the last time.
+    open: bool,
+    /// While a mouse button was down in the game: it had the mouse locked, and the cursor hidden.
+    saw_relative: bool,
+    saw_hidden: bool,
     /// The game had (or asked for) the mouse locked to it.
     game_relative: bool,
     /// The game had the cursor hidden.
     game_hidden: bool,
 }
 
-static MOUSE: Mutex<Mouse> = Mutex::new(Mouse { freed: false, game_relative: false, game_hidden: false });
+static MOUSE: Mutex<Mouse> = Mutex::new(Mouse { open: false, saw_relative: false, saw_hidden: false, game_relative: false, game_hidden: false });
 static TICK_QUEUED: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD: Mutex<Option<String>> = Mutex::new(None);
 /// A text field in the panel has the keyboard: SDL has to send typed text.
@@ -271,40 +275,50 @@ fn main_tick() {
         if (s.window_size)(window, &mut w, &mut h) {
             input.set_points(w as f32, h as f32);
         }
-        let captured = input.captured.load(Ordering::Relaxed) && !input.off.load(Ordering::Relaxed);
+        let open = input.open.load(Ordering::Relaxed) && !input.off.load(Ordering::Relaxed);
         let mut mouse = MOUSE.lock().unwrap();
-        if captured && !mouse.freed {
-            mouse.game_relative = (s.get_relative)(window);
-            mouse.game_hidden = !(s.cursor_visible)();
-            mouse.freed = true;
-            drop(mouse);
-            release(s, input.window.load(Ordering::Relaxed), input.release_held());
-            if (s.get_relative)(window) {
-                // put the pointer on the bar before the game lets go of it
-                let (x, y) = crate::ui::pointer_home(w as f32, h as f32);
-                (s.warp_mouse)(window, x, y);
-                (s.set_relative)(window, false);
+        if open && input.game_dragging() {
+            // turning the camera, maybe: a lock is the game's now, and one that was there before is back for it
+            if mouse.game_relative && !mouse.saw_relative && input.game_turning() && !(s.get_relative)(window) {
+                (s.set_relative)(window, true);
             }
-            (s.show_cursor)();
-        } else if captured {
-            // the game may lock the mouse again while the panel is open: it wants it back on close
+            mouse.saw_relative |= (s.get_relative)(window);
+            mouse.saw_hidden |= !(s.cursor_visible)();
+        } else if open {
+            // what the game took for that and gave back since, it doesn't want any more
+            if std::mem::take(&mut mouse.saw_relative) && !(s.get_relative)(window) {
+                mouse.game_relative = false;
+            }
+            if std::mem::take(&mut mouse.saw_hidden) && (s.cursor_visible)() {
+                mouse.game_hidden = false;
+            }
+            // a lock that stays without a button (first person): the panel needs the pointer
             if (s.get_relative)(window) {
                 mouse.game_relative = true;
+                if !mouse.open {
+                    // put the pointer on the bar before the game lets go of it
+                    let (x, y) = crate::ui::pointer_home(w as f32, h as f32);
+                    (s.warp_mouse)(window, x, y);
+                }
                 (s.set_relative)(window, false);
             }
             if !(s.cursor_visible)() {
                 mouse.game_hidden = true;
                 (s.show_cursor)();
             }
-        } else if mouse.freed {
-            mouse.freed = false;
-            if mouse.game_relative {
+        } else if mouse.open {
+            mouse.saw_relative = false;
+            mouse.saw_hidden = false;
+            if std::mem::take(&mut mouse.game_relative) {
                 (s.set_relative)(window, true);
             }
-            if mouse.game_hidden {
+            if std::mem::take(&mut mouse.game_hidden) {
                 (s.hide_cursor)();
             }
         }
+        mouse.open = open;
+        input.freed.store(open && mouse.game_relative, Ordering::Relaxed);
+        drop(mouse);
         if let Some(text) = CLIPBOARD.lock().unwrap().take()
             && let Ok(text) = std::ffi::CString::new(text)
         {
@@ -312,7 +326,7 @@ fn main_tick() {
         }
         // typing into the panel: text input on while one of its fields has the keyboard,
         // unless the game had it on already (then it's the game's to turn off)
-        let typing = captured && TEXT_WANTED.load(Ordering::Acquire);
+        let typing = TEXT_WANTED.load(Ordering::Acquire);
         if typing && !TEXT_STARTED.load(Ordering::Acquire) && !(s.text_input_active)(window) {
             (s.start_text_input)(window);
             TEXT_STARTED.store(true, Ordering::Release);
@@ -325,40 +339,6 @@ fn main_tick() {
                 *PASTED.lock().unwrap() = Some(CStr::from_ptr(text).to_string_lossy().into_owned());
                 (s.free)(text.cast());
             }
-        }
-    }
-}
-
-/// Tell the game everything it held is let go, through its own event queue.
-fn release(s: &Sdl, window: u32, held: Vec<Held>) {
-    if held.is_empty() {
-        return;
-    }
-    // SAFETY: fully initialised 128-byte events pushed onto SDL's queue, on the main thread.
-    unsafe {
-        let now = (s.ticks_ns)();
-        let (mut x, mut y) = (0.0f32, 0.0f32);
-        (s.mouse_state)(&mut x, &mut y);
-        for h in held {
-            let mut e = match h {
-                Held::Key(scancode) => {
-                    let mut e = Event::new(input::KEY_UP);
-                    e.put(24, scancode);
-                    e.put(28, (s.key_from_scancode)(scancode, 0, true));
-                    e
-                }
-                Held::Button(button) => {
-                    let mut e = Event::new(input::MOUSE_BUTTON_UP);
-                    e.put(24, button);
-                    e.put(26, 1u8);
-                    e.put(28, x);
-                    e.put(32, y);
-                    e
-                }
-            };
-            e.put(8, now);
-            e.put(16, window);
-            input::synthetic(|| (s.push_event)(&mut e));
         }
     }
 }

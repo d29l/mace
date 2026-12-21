@@ -6,8 +6,10 @@
 //!
 //! The open page's icon shows its name, and the page stands over it. A dot
 //! under an icon: something in there is on. The dock is dragged by the white
-//! bar at its top, or by any icon, and snaps back near its usual place; a click
-//! on the white bar folds it away, and it comes back with the page it had.
+//! bar at its top, or by any icon, and snaps back near its usual place. The game
+//! goes on around it: only clicks on the panel's own things are the panel's. A
+//! click on the white bar (or the panel's key) folds it away, and nothing else
+//! does; it comes back with the page it had.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,8 +41,6 @@ const TOAST_TOP: f32 = 12.0;
 const SLIDE: f64 = 0.12;
 /// Let go this close to its usual place, the bar goes back there.
 const SNAP: f32 = 28.0;
-/// Let go moving down this fast (points a second), it's put away.
-const FLICK: f32 = 1500.0;
 /// The most time between the two clicks of a double click.
 const DOUBLE_CLICK: f64 = 0.35;
 /// The pin that says where the bar was dragged to (its middle and its top, as parts of the screen).
@@ -636,8 +636,8 @@ pub struct Ui {
     reopened: bool,
     /// Where the bar was dragged to (its middle and top, as parts of the screen); none: its usual place.
     moved: Option<egui::Vec2>,
-    /// The bar is being dragged: where it was held, and where it was before.
-    held: Option<(egui::Vec2, Option<egui::Vec2>)>,
+    /// The bar is being dragged, by this part of it.
+    held: Option<egui::Vec2>,
     /// On its way back to its usual place: since when, and from where.
     returning: Option<(f64, egui::Pos2)>,
     /// When the moved bar's white bar was clicked: a second click sends it home, none folds it.
@@ -666,7 +666,7 @@ pub struct Ui {
     seeks: HashMap<String, (f64, Instant)>,
     /// The room each plugin menu was last said to have.
     sizes: HashMap<(String, String), (f32, f32)>,
-    /// Where pinned things were drawn this frame: clicks there are theirs, the panel open or not.
+    /// Where the bar, its page and pinned things were drawn this frame: clicks there are theirs, all others the game's.
     pub hits: Vec<Rect>,
     /// The screen, as of this frame.
     screen: Option<Rect>,
@@ -753,12 +753,6 @@ impl Ui {
             self.heights.remove(&card.id());
             self.page = Some(card);
         }
-    }
-
-    /// The panel closes for good: nothing comes back with it.
-    fn close(&mut self, actions: &mut Vec<Action>) {
-        self.page = None;
-        actions.push(Action::Close);
     }
 
     /// A plugin's picture as a white mask, to be tinted like the built-in icons.
@@ -869,7 +863,7 @@ impl Ui {
 
     /// Draw the panel; `progress` is how far the bar has come in, eased (0:
     /// closed, when only toasts and pins are drawn; it goes a little over 1 on the way in).
-    pub fn show(&mut self, root: &mut EUi, progress: f32, d: &Snapshot, escape: bool) -> Vec<Action> {
+    pub fn show(&mut self, root: &mut EUi, progress: f32, d: &Snapshot) -> Vec<Action> {
         let mut actions = Vec::new();
         for (title, body) in &d.toasts {
             self.toast(title.clone(), body.clone());
@@ -887,13 +881,6 @@ impl Ui {
         }
         if d.close {
             actions.push(Action::Close);
-        }
-        if escape {
-            if self.page.is_some() {
-                self.page = None;
-            } else {
-                actions.push(Action::Close);
-            }
         }
         let theme = d.config.as_ref().map(|c| c.theme.clone()).unwrap_or_default();
         let c = Colors::of(&theme);
@@ -913,18 +900,6 @@ impl Ui {
         // as at the start of the frame: one pinned in it shows from the next (or its pin would take the same click)
         let pinned_before = self.pins.clone();
         let open = progress > 0.0;
-        if open {
-            // the game behind: dimmed, and a click on it closes the panel
-            egui::Area::new(egui::Id::unique("mace-backdrop")).order(egui::Order::Middle).fade_in(false).constrain(false)
-                .fixed_pos(screen.min)
-                .show(&ctx, |ui| {
-                    let response = ui.allocate_rect(screen, Sense::click());
-                    ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha((110.0 * progress.min(1.0)) as u8));
-                    if response.clicked() {
-                        actions.push(Action::Close);
-                    }
-                });
-        }
         if open {
             if std::mem::take(&mut self.reopened)
                 && self.page == Some(Card::Servers)
@@ -1053,10 +1028,13 @@ impl Ui {
         let bar = rest.translate(vec2(0.0, (away - rest.min.y) * (1.0 - progress)));
 
         egui::Area::new(id).order(egui::Order::Foreground).fade_in(false).constrain(false).fixed_pos(bar.min).show(ctx, |ui| {
+            if !self.folding {
+                self.hits.push(bar);
+            }
             let painter = ui.painter().clone();
             painter.add(shadow().as_shape(bar, CornerRadius::same(RADIUS)));
             painter.rect_filled(bar, CornerRadius::same(RADIUS), c.background);
-            // the whole bar can be dragged, and a click on its empty parts isn't one on the game
+            // the whole bar can be dragged
             let held = ui.allocate_rect(bar, Sense::click_and_drag());
             let pointer = ctx.pointer_latest_pos().filter(|_| ui.rect_contains_pointer(bar));
             // the white bar, with some room round it
@@ -1152,12 +1130,12 @@ impl Ui {
         if held.drag_started()
             && let Some(from) = ctx.input(|i| i.pointer.press_origin())
         {
-            self.held = Some((from - pos2(rest.center().x, rest.min.y), self.moved));
+            self.held = Some(from - pos2(rest.center().x, rest.min.y));
             self.returning = None;
             self.handle_clicked = None;
             self.dragging = true;
         }
-        let Some((grab, before)) = self.held else { return };
+        let Some(grab) = self.held else { return };
         if let Some(pointer) = ctx.pointer_latest_pos().filter(|_| held.dragged()) {
             let to = pointer - grab;
             let usual = pos2(screen.center().x, screen.max.y - BAR_BOTTOM - BAR_HEIGHT);
@@ -1167,12 +1145,7 @@ impl Ui {
         if !held.dragged() {
             self.held = None;
             self.dragging = false;
-            if ctx.input(|i| i.pointer.velocity().y) > FLICK {
-                self.moved = before;
-                actions.push(Action::Close);
-            } else {
-                self.save_bar(actions);
-            }
+            self.save_bar(actions);
         }
     }
 
@@ -1208,13 +1181,11 @@ impl Ui {
                 if let Some(me) = me {
                     self.run(actions, &["rejoin", &me.id]);
                     self.say("Rejoining…");
-                    self.close(actions);
                 }
             }
             _ => {
                 self.run(actions, &["settings"]);
                 self.say("Opening Mace Settings…");
-                actions.push(Action::Close);
             }
         }
     }
@@ -1328,7 +1299,6 @@ impl Ui {
                         let below = line(ui.painter(), &subtitle, regular(13.0), c.subtext, width);
                         ui.painter().galley(pos2(rect.min.x + 18.0, rect.min.y + 46.0 - below.size().y / 2.0), below, c.subtext);
                     }
-                    // clicks on the page's empty parts aren't clicks on the game
                     let grab = Rect::from_min_size(rect.min, vec2(rect.width() - 14.0 - 34.0 * buttons, head));
                     let drag = ui.interact(grab, ui.scope_id().with("drag"), Sense::click_and_drag());
                     let over = drag.hovered();
@@ -1345,9 +1315,9 @@ impl Ui {
                 }
                 // a slim card's grip and pin, while it's pointed at (or being moved)
                 let near = ui.rect_contains_pointer(rect) || self.dragging;
+                // clicks here are the card's
+                self.hits.push(rect);
                 if pinned {
-                    // clicks here are the card's, even with the panel closed
-                    self.hits.push(rect);
                     // a slim one is moved by its grip
                     if strip {
                         let handle = Rect::from_center_size(pos2(rect.center().x, rect.min.y + 8.0), vec2(80.0, 16.0));
@@ -1443,9 +1413,7 @@ impl Ui {
                         }
                     }).response.rect
             });
-        if pinned {
-            self.hits.push(below.inner);
-        }
+        self.hits.push(below.inner);
     }
 
     /// A pinned page follows its handle.
@@ -1616,7 +1584,7 @@ impl Ui {
                     let link = format!("roblox://experiences/start?placeId={}", game.place);
                     self.run(actions, &["start", &me.id, &link]);
                     self.say(format!("Joining {}…", game.name));
-                    self.close(actions);
+                    self.page = None;
                 }
             }
         });
@@ -1660,7 +1628,6 @@ impl Ui {
             }
             if can_focus && icon_button(ui, c, Icon::Focus, &format!("Switch to {}", a.name), None).clicked() {
                 self.run(actions, &["focus", &a.id]);
-                actions.push(Action::Close);
             }
             if let Some(muted) = self.is_muted(a) {
                 let icon = if muted { Icon::Muted } else { Icon::Volume };
@@ -1752,7 +1719,7 @@ impl Ui {
         let target = format!("{} {}", self.browser.place, server.id);
         self.run(actions, &["start", me, &target]);
         self.say("Joining server…");
-        self.close(actions);
+        self.page = None;
     }
 
     fn servers(&mut self, ui: &mut EUi, c: Colors, d: &Snapshot, actions: &mut Vec<Action>) {
@@ -1949,7 +1916,7 @@ mod clicks {
         }
     }
 
-    fn frame(ctx: &egui::Context, ui: &mut Ui, progress: f32, events: Vec<egui::Event>, escape: bool,
+    fn frame(ctx: &egui::Context, ui: &mut Ui, progress: f32, events: Vec<egui::Event>,
              toasts: Vec<(String, String)>) -> Vec<Action> {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
@@ -1958,7 +1925,7 @@ mod clicks {
         };
         let mut actions = Vec::new();
         let data = snapshot(toasts);
-        let output = ctx.run_ui(raw, |root| actions = ui.show(root, progress, &data, escape));
+        let output = ctx.run_ui(raw, |root| actions = ui.show(root, progress, &data));
         let mut deltas = output.textures_delta;
         deltas.clear();
         actions
@@ -1969,36 +1936,32 @@ mod clicks {
     }
 
     fn clicked(ctx: &egui::Context, ui: &mut Ui, at: Pos2) -> Vec<Action> {
-        frame(ctx, ui, 1.0, vec![egui::Event::PointerMoved(at)], false, vec![]);
-        frame(ctx, ui, 1.0, vec![click(at, true)], false, vec![]);
-        frame(ctx, ui, 1.0, vec![click(at, false)], false, vec![])
+        frame(ctx, ui, 1.0, vec![egui::Event::PointerMoved(at)], vec![]);
+        frame(ctx, ui, 1.0, vec![click(at, true)], vec![]);
+        frame(ctx, ui, 1.0, vec![click(at, false)], vec![])
     }
 
     #[test]
-    fn a_click_on_the_game_closes_and_one_on_the_bar_doesnt() {
+    fn a_click_on_the_game_is_the_games_and_closes_nothing() {
         let ctx = egui::Context::default();
         setup(&ctx);
-        let mut ui = Ui::default();
-        ui.opened();
-        frame(&ctx, &mut ui, 1.0, vec![], false, vec![]);
-        frame(&ctx, &mut ui, 1.0, vec![], false, vec![]);
-        // the bar's end, where there's no icon
-        let end = pos2(ui.spots["home"].min.x - 3.0, 800.0 - BAR_BOTTOM - BAR_HEIGHT / 2.0);
-        let after = clicked(&ctx, &mut ui, end);
-        assert!(!after.iter().any(|a| matches!(a, Action::Close)), "the bar isn't the game");
-        let after = clicked(&ctx, &mut ui, pos2(300.0, 500.0));
-        assert!(after.iter().any(|a| matches!(a, Action::Close)));
-    }
-
-    #[test]
-    fn escape_closes_a_page_first() {
-        let ctx = egui::Context::default();
-        setup(&ctx);
-        let mut ui = Ui::default();
-        ui.page = Some(Card::Alts);
-        assert!(frame(&ctx, &mut ui, 1.0, vec![], true, vec![]).is_empty());
-        assert!(ui.page.is_none());
-        assert!(frame(&ctx, &mut ui, 1.0, vec![], true, vec![]).iter().any(|a| matches!(a, Action::Close)));
+        let mut ui = Ui { page: Some(Card::Alts), ..Default::default() };
+        for _ in 0..3 {
+            frame(&ctx, &mut ui, 1.0, vec![], vec![]);
+        }
+        let game = pos2(300.0, 200.0);
+        assert!(!ui.hits.iter().any(|r| r.contains(game)));
+        for mine in [ui.spots["alts"].center(), ui.spots["page:alts"].center()] {
+            assert!(ui.hits.iter().any(|r| r.contains(mine)));
+        }
+        assert!(!closes(&clicked(&ctx, &mut ui, game)));
+        assert!(ui.page == Some(Card::Alts));
+        // sliding out, or closed, it's in nobody's way
+        ui.folding = true;
+        frame(&ctx, &mut ui, 0.5, vec![], vec![]);
+        assert!(ui.hits.is_empty());
+        frame(&ctx, &mut ui, 0.0, vec![], vec![]);
+        assert!(ui.hits.is_empty());
     }
 
     /// Frames one sixtieth of a second apart, `n` of them after the events.
@@ -2010,7 +1973,7 @@ mod clicks {
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))), time: Some(*clock),
                                        events: events.take().unwrap_or_default(), ..Default::default() };
             let data = snapshot(vec![]);
-            let mut deltas = ctx.run_ui(raw, |root| all.extend(ui.show(root, 1.0, &data, false))).textures_delta;
+            let mut deltas = ctx.run_ui(raw, |root| all.extend(ui.show(root, 1.0, &data))).textures_delta;
             deltas.clear();
         }
         all
@@ -2119,8 +2082,8 @@ mod clicks {
         let ctx = egui::Context::default();
         setup(&ctx);
         let mut ui = Ui { page: Some(Card::Games), ..Default::default() };
-        frame(&ctx, &mut ui, 1.0, vec![], false, vec![]);
-        frame(&ctx, &mut ui, 1.0, vec![], false, vec![]);
+        frame(&ctx, &mut ui, 1.0, vec![], vec![]);
+        frame(&ctx, &mut ui, 1.0, vec![], vec![]);
         // the first row, under the page's top
         let at = ui.spots["page:games"].min + vec2(100.0, 56.0 + 12.0 + 28.0);
         let actions = clicked(&ctx, &mut ui, at);
@@ -2129,7 +2092,7 @@ mod clicks {
             _ => None,
         }).collect();
         assert_eq!(ran, [&vec!["start".to_string(), "main".into(), "roblox://experiences/start?placeId=1537690962".into()]]);
-        assert!(actions.iter().any(|a| matches!(a, Action::Close)));
+        assert!(!closes(&actions) && ui.page.is_none());
         assert_eq!(ago(0.0, 7200.0), "2 h ago");
     }
 
@@ -2191,10 +2154,10 @@ mod clicks {
         setup(&ctx);
         let mut ui = Ui::default();
         assert!(!ui.has_toasts());
-        frame(&ctx, &mut ui, 0.0, vec![], false, vec![("Joined Obby".into(), "Server in Paris".into())]);
+        frame(&ctx, &mut ui, 0.0, vec![], vec![("Joined Obby".into(), "Server in Paris".into())]);
         assert!(ui.has_toasts());
         ui.toasts[0].at -= std::time::Duration::from_secs_f32(TOAST_SECONDS + 0.1);
-        frame(&ctx, &mut ui, 0.0, vec![], false, vec![]);
+        frame(&ctx, &mut ui, 0.0, vec![], vec![]);
         assert!(!ui.has_toasts());
     }
 
@@ -2219,7 +2182,7 @@ mod clicks {
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))), events,
                                        ..Default::default() };
             let mut actions = Vec::new();
-            let mut deltas = ctx.run_ui(raw, |root| actions = ui.show(root, 1.0, data, false)).textures_delta;
+            let mut deltas = ctx.run_ui(raw, |root| actions = ui.show(root, 1.0, data)).textures_delta;
             deltas.clear();
             actions
         };
@@ -2297,8 +2260,16 @@ mod clicks {
         block(&ctx, &mut ui, &input, vec![egui::Event::Text("hello".into())]);
         let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
                                        modifiers: Default::default() };
+        assert!(ctx.egui_wants_keyboard_input());
         let actions = block(&ctx, &mut ui, &input, vec![enter]);
         assert_eq!(sent_plugin(&actions), [("k4".into(), "submit".into(), Some(serde_json::Value::String("hello".into())))]);
+        // a click elsewhere (down and up at once, as the input filter tells it) gives the keyboard back
+        click_block(&ctx, &mut ui, &input, pos2(150.0, 18.0));
+        assert!(ctx.egui_wants_keyboard_input());
+        let away = pos2(350.0, 250.0);
+        block(&ctx, &mut ui, &input, vec![egui::Event::PointerMoved(away), click(away, true), click(away, false)]);
+        block(&ctx, &mut ui, &input, vec![]);
+        assert!(!ctx.egui_wants_keyboard_input());
     }
 
     #[test]
@@ -2327,7 +2298,7 @@ mod clicks {
         for _ in 0..3 {
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
                                        ..Default::default() };
-            let mut deltas = ctx.run_ui(raw, |root| { ui.show(root, 1.0, &data, false); }).textures_delta;
+            let mut deltas = ctx.run_ui(raw, |root| { ui.show(root, 1.0, &data); }).textures_delta;
             deltas.clear();
         }
     }
@@ -2352,7 +2323,7 @@ mod clicks {
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))), events,
                                        ..Default::default() };
             let mut actions = Vec::new();
-            let mut deltas = ctx.run_ui(raw, |root| actions = ui.show(root, progress, data, false)).textures_delta;
+            let mut deltas = ctx.run_ui(raw, |root| actions = ui.show(root, progress, data)).textures_delta;
             deltas.clear();
             actions
         };
@@ -2431,7 +2402,7 @@ mod clicks {
             let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))), events,
                                        ..Default::default() };
             let mut actions = Vec::new();
-            let mut deltas = ctx.run_ui(raw, |root| actions = ui.show(root, 1.0, data, false)).textures_delta;
+            let mut deltas = ctx.run_ui(raw, |root| actions = ui.show(root, 1.0, data)).textures_delta;
             deltas.clear();
             actions
         };

@@ -1,9 +1,8 @@
 //! Drawing the panel onto the game's frames.
 //!
 //! While the panel is open (or sliding), each present of the game's swapchain
-//! gets one submission of ours: it waits on the game's semaphores, blurs a small
-//! copy of the frame behind the panel, draws the UI on top, and signals a
-//! semaphore the present then waits on. While it's closed nothing is recorded:
+//! gets one submission of ours: it waits on the game's semaphores, draws the UI on
+//! top of the frame, and signals a semaphore the present then waits on. While it's closed nothing is recorded:
 //! the present hook only checks one flag. Everything per image (view,
 //! framebuffer, commands) is made the first time that image is drawn on.
 
@@ -16,7 +15,7 @@ use ash::vk::Handle;
 
 use crate::hooks::Device;
 use crate::panel::{self, Frame};
-use crate::{debug, detail, note};
+use crate::{debug, note};
 
 static SPIRV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/panel.spv"));
 const FENCE_WAIT: u64 = 1_000_000_000;
@@ -122,36 +121,6 @@ struct Slot {
     staging: Vec<Buffer>,
 }
 
-/// The blur's image: the frame at half size, then each level half the one
-/// before. Every level can be drawn into and sampled from.
-struct Blur {
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    sizes: Vec<vk::Extent2D>,
-    views: Vec<vk::ImageView>,
-    sets: Vec<vk::DescriptorSet>,
-    framebuffers: Vec<vk::Framebuffer>,
-}
-
-impl Blur {
-    fn destroy(self, dev: &Device, descriptors: Option<vk::DescriptorPool>) {
-        // SAFETY: no submission of ours uses it any more.
-        unsafe {
-            if let Some(pool) = descriptors {
-                let _ = dev.fns.free_descriptor_sets(pool, &self.sets);
-            }
-            for f in self.framebuffers {
-                dev.fns.destroy_framebuffer(f, None);
-            }
-            for v in self.views {
-                dev.fns.destroy_image_view(v, None);
-            }
-            dev.fns.destroy_image(self.image, None);
-            dev.fns.free_memory(self.memory, None);
-        }
-    }
-}
-
 pub struct Swapchain {
     format: vk::Format,
     extent: vk::Extent2D,
@@ -159,9 +128,6 @@ pub struct Swapchain {
     images: Vec<vk::Image>,
     slots: Vec<Option<Slot>>,
     pool: Option<(u32, vk::CommandPool)>,
-    blur: Option<Blur>,
-    /// No blur on this swapchain (format or usage don't allow the copies): dim only.
-    no_blur: bool,
 }
 
 impl Swapchain {
@@ -178,18 +144,9 @@ impl Swapchain {
         note!("drawing on the game's swapchain: {:?} {}x{}, {} images, {:?}, usage {:?}, video {}",
               info.image_format, info.image_extent.width, info.image_extent.height, images.len(), info.present_mode,
               info.image_usage, panel::video_driver());
-        let blur_ok = info.image_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) && {
-            // SAFETY: a plain format query.
-            let props = unsafe {
-                dev.instance.fns.get_physical_device_format_properties(dev.physical, info.image_format)
-            };
-            let needed = vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST
-                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR | vk::FormatFeatureFlags::COLOR_ATTACHMENT;
-            props.optimal_tiling_features.contains(needed)
-        };
         Swapchain {
             format: info.image_format, extent: info.image_extent, usage: info.image_usage,
-            slots: images.iter().map(|_| None).collect(), images, pool: None, blur: None, no_blur: !blur_ok,
+            slots: images.iter().map(|_| None).collect(), images, pool: None,
         }
     }
 
@@ -226,10 +183,6 @@ impl Swapchain {
 
     pub fn destroy(&mut self, dev: &Device) {
         self.drop_slots(dev);
-        if let Some(blur) = self.blur.take() {
-            let pool = dev.renderer.lock().unwrap().as_ref().map(|r| r.descriptors);
-            blur.destroy(dev, pool);
-        }
     }
 
     fn slot(&mut self, dev: &Device, pass: vk::RenderPass, family: u32, index: usize) -> Result<&mut Slot, vk::Result> {
@@ -284,11 +237,6 @@ struct Texture {
 struct Pass {
     render_pass: vk::RenderPass,
     ui: vk::Pipeline,
-    blur: vk::Pipeline,
-    /// Draws one level of the blur's image (overwritten whole, then sampled).
-    level_pass: vk::RenderPass,
-    down: vk::Pipeline,
-    up: vk::Pipeline,
 }
 
 /// The panel's pipelines and textures on one device.
@@ -339,11 +287,8 @@ impl Renderer {
                 dev.fns.free_memory(t.memory, None);
             }
             for (_, p) in self.passes.drain() {
-                for pipeline in [p.ui, p.blur, p.down, p.up] {
-                    dev.fns.destroy_pipeline(pipeline, None);
-                }
+                dev.fns.destroy_pipeline(p.ui, None);
                 dev.fns.destroy_render_pass(p.render_pass, None);
-                dev.fns.destroy_render_pass(p.level_pass, None);
             }
             dev.fns.destroy_descriptor_pool(self.descriptors, None);
             dev.fns.destroy_pipeline_layout(self.layout, None);
@@ -381,46 +326,13 @@ impl Renderer {
                 .alpha_blend_op(vk::BlendOp::ADD)
                 // never the alpha channel: the window's own transparency stays the game's
                 .color_write_mask(vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B);
-            let straight = premultiplied.src_color_blend_factor(vk::BlendFactor::SRC_ALPHA);
-            // a level of the blur: whatever was there is replaced, and it's left ready to be sampled;
-            // it waits for the reads of the level before it, and the next pass waits for its writes
-            let level_pass = dev.fns.create_render_pass(&vk::RenderPassCreateInfo::default()
-                .attachments(&[vk::AttachmentDescription::default().format(format).samples(vk::SampleCountFlags::TYPE_1)
-                    .load_op(vk::AttachmentLoadOp::DONT_CARE).store_op(vk::AttachmentStoreOp::STORE)
-                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE).stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                    .initial_layout(vk::ImageLayout::UNDEFINED).final_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)])
-                .subpasses(&[vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                    .color_attachments(&[vk::AttachmentReference::default().attachment(0)
-                        .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)])])
-                .dependencies(&[
-                    vk::SubpassDependency::default().src_subpass(vk::SUBPASS_EXTERNAL).dst_subpass(0)
-                        .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                                        | vk::PipelineStageFlags::TRANSFER)
-                        .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::TRANSFER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
-                    vk::SubpassDependency::default().src_subpass(0).dst_subpass(vk::SUBPASS_EXTERNAL)
-                        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-                        .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
-                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                        .dst_access_mask(vk::AccessFlags::SHADER_READ),
-                ]), None)?;
-            let replace = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA);
-            let made = [
-                self.pipeline(dev, render_pass, fragment, premultiplied),
-                self.pipeline(dev, render_pass, c"fs_blur", straight),
-                self.pipeline(dev, level_pass, c"fs_down", replace),
-                self.pipeline(dev, level_pass, c"fs_up", replace),
-            ];
-            if let [Ok(ui), Ok(blur), Ok(down), Ok(up)] = made {
-                return Ok(Pass { render_pass, ui, blur, level_pass, down, up });
+            match self.pipeline(dev, render_pass, fragment, premultiplied) {
+                Ok(ui) => Ok(Pass { render_pass, ui }),
+                Err(e) => {
+                    dev.fns.destroy_render_pass(render_pass, None);
+                    Err(e)
+                }
             }
-            for p in made.into_iter().flatten() {
-                dev.fns.destroy_pipeline(p, None);
-            }
-            dev.fns.destroy_render_pass(render_pass, None);
-            dev.fns.destroy_render_pass(level_pass, None);
-            Err(vk::Result::ERROR_INITIALIZATION_FAILED)
         }
     }
 
@@ -620,89 +532,12 @@ fn grow(dev: &Device, buffer: &mut Option<Buffer>, needed: u64, usage: vk::Buffe
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blit(dev: &Device, cmd: vk::CommandBuffer, src: vk::Image, src_level: u32, src_size: vk::Extent2D,
-        dst: vk::Image, dst_level: u32, dst_size: vk::Extent2D) {
-    let layers = |level| vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR)
-        .mip_level(level).layer_count(1);
-    let corner = |e: vk::Extent2D| vk::Offset3D { x: e.width as i32, y: e.height as i32, z: 1 };
-    // SAFETY: recording into our own command buffer, images in the layouts named.
-    unsafe {
-        dev.fns.cmd_blit_image(cmd, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[
-            vk::ImageBlit::default()
-                .src_subresource(layers(src_level)).src_offsets([vk::Offset3D::default(), corner(src_size)])
-                .dst_subresource(layers(dst_level)).dst_offsets([vk::Offset3D::default(), corner(dst_size)]),
-        ], vk::Filter::LINEAR);
-    }
-}
-
-/// Levels of the blur: half size, then halved again and again. Down to a
-/// sixteenth of the frame and back up: a wide, smooth blur for little work.
-const BLUR_LEVELS: u32 = 4;
-
-/// The blur's image, in the swapchain's format, with a view, a framebuffer and
-/// a descriptor (for sampling) per level.
-fn make_blur(dev: &Device, renderer: &Renderer, level_pass: vk::RenderPass, format: vk::Format,
-             extent: vk::Extent2D) -> Result<Blur, vk::Result> {
-    let size = vk::Extent2D { width: (extent.width / 2).max(1), height: (extent.height / 2).max(1) };
-    let levels = BLUR_LEVELS.min(32 - size.width.min(size.height).leading_zeros()).max(1);
-    // SAFETY: plain object creation on the game's device; on failure what was made is freed.
-    unsafe {
-        let image = dev.fns.create_image(&vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D)
-            .format(format).extent(vk::Extent3D { width: size.width, height: size.height, depth: 1 })
-            .mip_levels(levels).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT),
-            None)?;
-        let memory = match allocate(dev, dev.fns.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-            Ok(m) => m,
-            Err(e) => {
-                dev.fns.destroy_image(image, None);
-                return Err(e);
-            }
-        };
-        let mut blur = Blur { image, memory, sizes: Vec::new(), views: Vec::new(), sets: Vec::new(), framebuffers: Vec::new() };
-        let made = (|| -> Result<(), vk::Result> {
-            dev.fns.bind_image_memory(image, memory, 0)?;
-            for level in 0..levels {
-                let s = vk::Extent2D { width: (size.width >> level).max(1), height: (size.height >> level).max(1) };
-                let view = dev.fns.create_image_view(&vk::ImageViewCreateInfo::default().image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(color_range(level, 1)), None)?;
-                blur.views.push(view);
-                blur.sets.push(renderer.descriptor(dev, view)?);
-                blur.framebuffers.push(dev.fns.create_framebuffer(&vk::FramebufferCreateInfo::default()
-                    .render_pass(level_pass).attachments(&[view]).width(s.width).height(s.height).layers(1), None)?);
-                blur.sizes.push(s);
-            }
-            Ok(())
-        })();
-        match made {
-            Ok(()) => Ok(blur),
-            Err(e) => {
-                blur.destroy(dev, Some(renderer.descriptors));
-                Err(e)
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn draw(dev: &Device, renderer: &mut Renderer, chain: &mut Swapchain, queue: vk::Queue, family: u32, index: usize,
         info: &vk::PresentInfoKHR<'_>, frame: Frame, submitted: &mut Option<vk::Semaphore>) -> Result<(), vk::Result> {
     let (format, extent, image) = (chain.format, chain.extent, chain.images[index]);
     let can_copy = chain.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
     let pass = renderer.pass(dev, format)?;
-    let (render_pass, ui_pipeline, blur_pipeline) = (pass.render_pass, pass.ui, pass.blur);
-    let (level_pass, down_pipeline, up_pipeline) = (pass.level_pass, pass.down, pass.up);
-    if chain.blur.is_none() && !chain.no_blur && frame.blur > 0.0 {
-        match make_blur(dev, renderer, level_pass, format, extent) {
-            Ok(b) => chain.blur = Some(b),
-            Err(e) => {
-                detail!("no blur: {e:?}");
-                chain.no_blur = true;
-            }
-        }
-    }
-    let blur = chain.blur.as_ref().filter(|_| frame.blur > 0.0)
-        .map(|b| (b.image, b.sizes.clone(), b.sets.clone(), b.framebuffers.clone()));
+    let (render_pass, ui_pipeline) = (pass.render_pass, pass.ui);
     {
         let slot = chain.slot(dev, render_pass, family, index)?;
         // SAFETY: our own fence; the slot's last submission must be done before it's reused.
@@ -775,13 +610,7 @@ fn draw(dev: &Device, renderer: &mut Renderer, chain: &mut Swapchain, queue: vk:
             staging.push(buffer);
         }
 
-        // the vertices: the blur's one big triangle, then egui's meshes
-        let fade = (frame.blur.clamp(0.0, 1.0) * 255.0) as u8;
-        let mut vertices = vec![
-            Vertex { pos: [-1.0, -1.0], uv: [0.0, 0.0], color: [255, 255, 255, fade] },
-            Vertex { pos: [3.0, -1.0], uv: [2.0, 0.0], color: [255, 255, 255, fade] },
-            Vertex { pos: [-1.0, 3.0], uv: [0.0, 2.0], color: [255, 255, 255, fade] },
-        ];
+        let mut vertices = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
         let mut draws = Vec::new();
         for clipped in &frame.primitives {
@@ -806,48 +635,12 @@ fn draw(dev: &Device, renderer: &mut Renderer, chain: &mut Swapchain, queue: vk:
         let viewport = |e: vk::Extent2D| vk::Viewport {
             x: 0.0, y: 0.0, width: e.width as f32, height: e.height as f32, min_depth: 0.0, max_depth: 1.0,
         };
-        if let Some((blur_image, sizes, sets, framebuffers)) = &blur {
-            // the frame at half size, then the dual filter: down to the smallest level and back up,
-            // each pass one fullscreen triangle sampling the level before
-            barrier(dev, cmd, *blur_image, color_range(0, 1),
-                    (vk::ImageLayout::UNDEFINED, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::AccessFlags::empty()),
-                    (vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_WRITE));
-            barrier(dev, cmd, image, whole, game_wrote,
-                    (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_READ));
-            blit(dev, cmd, image, 0, extent, *blur_image, 0, sizes[0]);
-            barrier(dev, cmd, *blur_image, color_range(0, 1),
-                    (vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::TRANSFER_WRITE),
-                    (vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::AccessFlags::SHADER_READ));
-            barrier(dev, cmd, image, whole,
-                    (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::PipelineStageFlags::TRANSFER, vk::AccessFlags::empty()), attachment);
-            let levels = sizes.len();
-            let steps = (1..levels).map(|l| (down_pipeline, l - 1, l))
-                .chain((0..levels.saturating_sub(1)).rev().map(|l| (up_pipeline, l + 1, l)));
-            for (pipeline, from, to) in steps {
-                dev.fns.cmd_begin_render_pass(cmd, &vk::RenderPassBeginInfo::default().render_pass(level_pass)
-                    .framebuffer(framebuffers[to]).render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: sizes[to] }),
-                    vk::SubpassContents::INLINE);
-                dev.fns.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                dev.fns.cmd_set_viewport(cmd, 0, &[viewport(sizes[to])]);
-                dev.fns.cmd_set_scissor(cmd, 0, &[vk::Rect2D { offset: vk::Offset2D::default(), extent: sizes[to] }]);
-                dev.fns.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, renderer.layout, 0, &[sets[from]], &[]);
-                dev.fns.cmd_draw(cmd, 3, 1, 0, 0);
-                dev.fns.cmd_end_render_pass(cmd);
-            }
-        } else {
-            barrier(dev, cmd, image, whole, game_wrote, attachment);
-        }
+        barrier(dev, cmd, image, whole, game_wrote, attachment);
 
         dev.fns.cmd_begin_render_pass(cmd, &vk::RenderPassBeginInfo::default().render_pass(render_pass)
             .framebuffer(slot.framebuffer).render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent }),
             vk::SubpassContents::INLINE);
         dev.fns.cmd_set_viewport(cmd, 0, &[viewport(extent)]);
-        if let Some((_, _, sets, _)) = &blur {
-            dev.fns.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, blur_pipeline);
-            dev.fns.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, renderer.layout, 0, &[sets[0]], &[]);
-            dev.fns.cmd_set_scissor(cmd, 0, &[vk::Rect2D { offset: vk::Offset2D::default(), extent }]);
-            dev.fns.cmd_draw(cmd, 3, 1, 0, 0);
-        }
         dev.fns.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, ui_pipeline);
         for d in &draws {
             dev.fns.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, renderer.layout, 0, &[d.set], &[]);

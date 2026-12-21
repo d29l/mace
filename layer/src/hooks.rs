@@ -315,7 +315,7 @@ unsafe extern "system" fn queue_present(queue: vk::Queue, info: *const vk::Prese
         let Some(dev) = device_of(key(queue)) else { return vk::Result::ERROR_DEVICE_LOST };
         if dev.active {
             // a game in the background waits here for its next frame slot
-            pace::before_present(panel::INPUT.captured.load(std::sync::atomic::Ordering::Relaxed));
+            pace::before_present();
         }
         if !dev.active || !panel::visible() {
             return (dev.swap.queue_present_khr)(queue, info);

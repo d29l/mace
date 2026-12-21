@@ -2,17 +2,16 @@
 //! event filter (see `sdl`). Kept free of SDL calls so it can be tested alone.
 //!
 //! - The panel key opens and closes the panel, and the game never sees it.
-//! - While the panel is open ("captured"), keys, typing and the mouse go to the
-//!   panel instead of the game. Window, quit, device and the game's own events
-//!   always pass.
-//! - Keys and buttons the game saw go down before the panel opened are let go
-//!   (synthetic releases, sent from the main thread), so nothing stays held;
-//!   their real releases are then swallowed, like those of everything pressed
-//!   while the panel was open.
+//! - The game keeps everything else, open or not, except what's done on the
+//!   panel: presses and scrolling over the bar, its pages and pinned cards
+//!   (`hits`), and the keyboard while one of its text fields has it.
+//! - The release of everything the panel took goes to the panel too, and the
+//!   game gets the release of everything it saw go down.
 
 use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
 
 use mace_proto::{Key, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
 
@@ -141,7 +140,7 @@ pub enum UiEvent {
     Text(String),
 }
 
-/// Something held when the panel opened, to be released for the game.
+/// Something held down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Held {
     Key(u32),
@@ -170,8 +169,14 @@ impl Pressed {
 }
 
 pub struct Input {
-    /// The panel is open: input goes to it, not the game.
-    pub captured: AtomicBool,
+    /// The panel is open: the mouse has to be free to use it.
+    pub open: AtomicBool,
+    /// One of the panel's text fields has the keyboard.
+    pub typing: AtomicBool,
+    /// The mouse was locked by the game and is free for the panel: its motion isn't the game's to turn the camera with.
+    pub freed: AtomicBool,
+    /// When the game last had a mouse button let go.
+    let_go: Mutex<Option<Instant>>,
     /// The panel's key was pressed this many times since the panel last looked.
     toggles: AtomicU32,
     /// scancode | mods << 32; 0 = no key
@@ -184,12 +189,12 @@ pub struct Input {
     pub window: AtomicU32,
     /// Off for good (the panel was disabled): everything passes.
     pub off: AtomicBool,
-    /// Where pinned things are (window points, x0 y0 x1 y1): with the mouse
-    /// free, clicks there are theirs, the panel open or not.
+    /// Where the panel's things are (window points, x0 y0 x1 y1): with the mouse
+    /// free, clicks there are theirs.
     hits: Mutex<Vec<[f32; 4]>>,
     /// The mouse is free (not held by the game for its camera), as last seen.
     mouse_free: AtomicBool,
-    /// A press on a pinned thing is going on: what follows is the panel's too.
+    /// A press on one of them is going on: what follows is the panel's too.
     grabbed: AtomicBool,
     /// The pointer was last said to be away (locked by the game).
     away: AtomicBool,
@@ -222,7 +227,10 @@ impl Default for Input {
 impl Input {
     pub const fn new() -> Input {
         Input {
-            captured: AtomicBool::new(false),
+            open: AtomicBool::new(false),
+            typing: AtomicBool::new(false),
+            freed: AtomicBool::new(false),
+            let_go: Mutex::new(None),
             toggles: AtomicU32::new(0),
             hotkey: AtomicU64::new(0),
             pressed: Mutex::new(Pressed { game: Vec::new(), swallowed: Vec::new() }),
@@ -278,8 +286,8 @@ impl Input {
         self.mouse_free.store(free, Ordering::Relaxed);
     }
 
-    /// Whether (x, y) is on something pinned, with the mouse free to click it.
-    fn on_pinned(&self, x: f32, y: f32) -> bool {
+    /// Whether (x, y) is on something of the panel's, with the mouse free to click it.
+    fn on_panel(&self, x: f32, y: f32) -> bool {
         self.mouse_free.load(Ordering::Relaxed)
             && self.hits.lock().unwrap().iter().any(|r| x >= r[0] && y >= r[1] && x < r[2] && y < r[3])
     }
@@ -295,15 +303,16 @@ impl Input {
         }
     }
 
-    /// Everything the game holds down, now to be released for it; from here on
-    /// their real releases are swallowed.
-    pub fn release_held(&self) -> Vec<Held> {
-        let mut p = self.pressed.lock().unwrap();
-        let held = std::mem::take(&mut p.game);
-        for h in &held {
-            Pressed::add(&mut p.swallowed, *h);
-        }
-        held
+    /// A mouse button is down in the game, or was a moment ago (it may still be
+    /// about to lock or free the mouse for it).
+    pub fn game_dragging(&self) -> bool {
+        self.pressed.lock().unwrap().game.iter().any(|h| matches!(h, Held::Button(_)))
+            || self.let_go.lock().unwrap().is_some_and(|at| at.elapsed().as_millis() < 150)
+    }
+
+    /// The right button, which turns the camera, is down in the game.
+    pub fn game_turning(&self) -> bool {
+        self.pressed.lock().unwrap().game.contains(&Held::Button(3))
     }
 
     /// The filter's decision for one event: true lets the game have it.
@@ -311,20 +320,19 @@ impl Input {
         if SYNTHETIC.with(Cell::get) || self.off.load(Ordering::Relaxed) {
             return true;
         }
-        let captured = self.captured.load(Ordering::Relaxed);
+        let typing = self.typing.load(Ordering::Relaxed);
         match e.kind() {
             KEY_DOWN => {
                 let key = Held::Key(e.scancode());
                 if self.is_hotkey(e.scancode(), e.keymod()) {
                     if !e.repeat() {
-                        // swallowing starts now; the panel opens (or closes) on its next frame
-                        self.captured.store(true, Ordering::Relaxed);
+                        // the panel opens (or closes) on its next frame
                         self.toggle();
                     }
                     Pressed::add(&mut self.pressed.lock().unwrap().swallowed, key);
                     return false;
                 }
-                if captured {
+                if typing {
                     if !e.repeat() {
                         Pressed::add(&mut self.pressed.lock().unwrap().swallowed, key);
                     }
@@ -339,32 +347,28 @@ impl Input {
                 let mut p = self.pressed.lock().unwrap();
                 if Pressed::remove(&mut p.swallowed, key) {
                     drop(p);
-                    if captured {
+                    if typing {
                         self.queue(UiEvent::Key { scancode: e.scancode(), down: false, mods: mods(e.keymod()) });
                     }
                     return false;
                 }
-                // the game saw this go down: it gets the release, open or not
+                // the game saw this go down: it gets the release, typing or not
                 Pressed::remove(&mut p.game, key)
-                    || !captured
+                    || !typing
             }
             TEXT_INPUT => {
-                if captured && let Some(text) = e.text() {
+                if typing && let Some(text) = e.text() {
                     self.queue(UiEvent::Text(text));
                 }
-                !captured
+                !typing
             }
-            TEXT_EDITING | TEXT_EDITING_CANDIDATES => !captured,
+            TEXT_EDITING | TEXT_EDITING_CANDIDATES => !typing,
             MOUSE_MOTION => {
-                if captured {
-                    let (x, y) = e.motion();
-                    self.queue(UiEvent::Move(x, y));
-                    return false;
-                }
-                if self.hits.lock().unwrap().is_empty() {
+                let freed = self.freed.load(Ordering::Relaxed);
+                if !freed && self.hits.lock().unwrap().is_empty() {
                     return true;
                 }
-                // pinned things show the pointer over them (the game still gets it), unless they've been grabbed
+                // the panel's things show the pointer over them (the game still gets it), unless they've been grabbed
                 if self.mouse_free.load(Ordering::Relaxed) {
                     let (x, y) = e.motion();
                     self.away.store(false, Ordering::Relaxed);
@@ -372,23 +376,23 @@ impl Input {
                 } else if !self.away.swap(true, Ordering::Relaxed) {
                     self.queue(UiEvent::Move(-10_000.0, -10_000.0));
                 }
-                !self.grabbed.load(Ordering::Relaxed)
+                !self.grabbed.load(Ordering::Relaxed) && (!freed || self.game_dragging())
             }
             MOUSE_BUTTON_DOWN => {
                 let button = Held::Button(e.button());
                 let (x, y) = e.button_at();
-                if !captured && self.on_pinned(x, y) {
+                if self.on_panel(x, y) {
                     self.grabbed.store(true, Ordering::Relaxed);
                     Pressed::add(&mut self.pressed.lock().unwrap().swallowed, button);
                     self.queue(UiEvent::Move(x, y));
                     self.queue(UiEvent::Button { button: e.button(), down: true, x, y });
                     return false;
                 }
-                if captured {
-                    Pressed::add(&mut self.pressed.lock().unwrap().swallowed, button);
-                    let (x, y) = e.button_at();
+                if typing {
+                    // the game's, and the text field lets go of the keyboard
+                    self.queue(UiEvent::Move(x, y));
                     self.queue(UiEvent::Button { button: e.button(), down: true, x, y });
-                    return false;
+                    self.queue(UiEvent::Button { button: e.button(), down: false, x, y });
                 }
                 Pressed::add(&mut self.pressed.lock().unwrap().game, button);
                 true
@@ -398,26 +402,24 @@ impl Input {
                 let mut p = self.pressed.lock().unwrap();
                 if Pressed::remove(&mut p.swallowed, button) {
                     drop(p);
-                    let grabbed = self.grabbed.swap(false, Ordering::Relaxed);
-                    if captured || grabbed {
-                        let (x, y) = e.button_at();
-                        self.queue(UiEvent::Button { button: e.button(), down: false, x, y });
-                    }
+                    self.grabbed.store(false, Ordering::Relaxed);
+                    let (x, y) = e.button_at();
+                    self.queue(UiEvent::Button { button: e.button(), down: false, x, y });
                     return false;
                 }
-                Pressed::remove(&mut p.game, button) || !captured
+                Pressed::remove(&mut p.game, button);
+                *self.let_go.lock().unwrap() = Some(Instant::now());
+                true
             }
             MOUSE_WHEEL => {
                 let (x, y) = e.wheel_at();
-                if captured || self.on_pinned(x, y) {
+                if self.on_panel(x, y) {
                     let (dx, dy) = e.wheel();
                     self.queue(UiEvent::Wheel { dx, dy });
                     return false;
                 }
                 true
             }
-            // touch, pinch and pen: the panel doesn't use them, the game doesn't get them while it's open
-            0x700..=0x7ff | 0x1300..=0x13ff => !captured,
             WINDOW_RESIZED => {
                 let (w, h) = e.data();
                 self.set_points(w as f32, h as f32);
@@ -463,85 +465,58 @@ mod tests {
     #[test]
     fn the_key_opens_and_the_game_never_sees_it() {
         let input = panel();
+        assert!(input.filter(&key(true, W, 0)));
         assert!(input.filter(&key(true, LGUI, GUI_MOD)), "Super alone is the game's");
         assert!(!input.filter(&key(true, TAB, GUI_MOD)));
-        assert!(input.captured.load(Ordering::Relaxed));
         assert_eq!(input.take_toggles(), 1);
-        // the panel releases what the game held (Super) ...
-        assert_eq!(input.release_held(), vec![Held::Key(LGUI)]);
-        // ... so the real releases of both are swallowed
+        input.open.store(true, Ordering::Relaxed);
         assert!(!input.filter(&key(false, TAB, GUI_MOD)));
-        assert!(!input.filter(&key(false, LGUI, 0)));
-        // Tab without Super is just Tab, for the panel while it's open
-        assert!(!input.filter(&key(true, TAB, 0)));
-        assert_eq!(input.take_toggles(), 0);
-    }
-
-    #[test]
-    fn a_held_key_is_released_once_and_its_real_release_swallowed() {
-        let input = panel();
+        assert!(input.filter(&key(false, LGUI, 0)));
+        // you walk on with it open
         assert!(input.filter(&key(true, W, 0)));
-        assert!(!input.filter(&key(true, TAB, GUI_MOD)));
-        assert_eq!(input.release_held(), vec![Held::Key(W)]);
-        assert!(!input.filter(&key(true, W, 0)), "a repeat of W isn't the game's while open");
-        assert!(!input.filter(&key(false, W, 0)));
-        input.captured.store(false, Ordering::Relaxed);
-        assert!(input.filter(&key(true, W, 0)), "after closing, W is the game's again");
         assert!(input.filter(&key(false, W, 0)));
-    }
-
-    #[test]
-    fn a_release_the_game_is_owed_passes_even_while_open() {
-        let input = panel();
-        assert!(input.filter(&button(true, 3, 10.0, 10.0)));
-        input.captured.store(true, Ordering::Relaxed);
-        // released before the main thread got to it: the game still gets it
-        assert!(input.filter(&button(false, 3, 10.0, 10.0)));
-        assert_eq!(input.release_held(), vec![]);
-    }
-
-    #[test]
-    fn while_open_the_mouse_and_keys_go_to_the_panel() {
-        let input = panel();
-        input.captured.store(true, Ordering::Relaxed);
-        let mut motion = Event::new(MOUSE_MOTION);
-        motion.put(28, 100.0f32);
-        motion.put(32, 50.0f32);
-        assert!(!input.filter(&motion));
-        assert!(!input.filter(&button(true, 1, 100.0, 50.0)));
-        assert!(!input.filter(&button(false, 1, 100.0, 50.0)));
-        assert!(!input.filter(&key(true, SCANCODE_ESCAPE, 0)));
-        assert!(!input.filter(&Event::new(TEXT_INPUT)));
-        assert!(input.filter(&Event::new(QUIT)), "quitting is always the game's");
-        assert!(input.filter(&Event::new(USER)), "the game's own events always pass");
-        assert_eq!(input.drain(), vec![
-            UiEvent::Move(100.0, 50.0),
-            UiEvent::Button { button: 1, down: true, x: 100.0, y: 50.0 },
-            UiEvent::Button { button: 1, down: false, x: 100.0, y: 50.0 },
-            UiEvent::Key { scancode: SCANCODE_ESCAPE, down: true, mods: 0 },
-        ]);
-        input.captured.store(false, Ordering::Relaxed);
-        assert!(input.filter(&motion));
+        assert!(input.filter(&key(true, SCANCODE_ESCAPE, 0)), "the game's own menu");
+        assert!(input.filter(&key(true, TAB, 0)));
+        assert_eq!(input.take_toggles(), 0);
         assert!(input.drain().is_empty());
     }
 
     #[test]
-    fn closing_with_the_key_keeps_its_release_from_the_game() {
+    fn typing_in_the_panel_keeps_the_keys_from_the_game() {
         let input = panel();
-        input.captured.store(true, Ordering::Relaxed);
-        assert!(!input.filter(&key(true, LGUI, GUI_MOD)));
-        assert!(!input.filter(&key(true, TAB, GUI_MOD)));
-        assert_eq!(input.take_toggles(), 1);
-        input.captured.store(false, Ordering::Relaxed); // the panel closed
-        assert!(!input.filter(&key(false, TAB, GUI_MOD)));
-        assert!(!input.filter(&key(false, LGUI, 0)));
         assert!(input.filter(&key(true, W, 0)));
+        input.typing.store(true, Ordering::Relaxed);
+        assert!(!input.filter(&key(true, SCANCODE_ESCAPE, 0)));
+        assert!(!input.filter(&Event::new(TEXT_INPUT)));
+        assert!(input.filter(&key(false, W, 0)), "it was let go for the game, which saw it go down");
+        assert!(input.filter(&Event::new(QUIT)), "quitting is always the game's");
+        assert_eq!(input.drain(), [UiEvent::Key { scancode: SCANCODE_ESCAPE, down: true, mods: 0 }]);
+        // a click in the game is the game's, and ends the typing
+        assert!(input.filter(&button(true, 1, 5.0, 5.0)));
+        assert!(input.drain().contains(&UiEvent::Button { button: 1, down: true, x: 5.0, y: 5.0 }));
+        input.typing.store(false, Ordering::Relaxed);
+        assert!(!input.filter(&key(false, SCANCODE_ESCAPE, 0)), "the game never saw it go down");
+        assert!(input.filter(&key(true, W, 0)));
+    }
+
+    #[test]
+    fn a_mouse_freed_for_the_panel_turns_no_camera_until_its_dragged() {
+        let input = panel();
+        input.freed.store(true, Ordering::Relaxed);
+        let mut motion = Event::new(MOUSE_MOTION);
+        motion.put(28, 50.0f32);
+        assert!(!input.filter(&motion));
+        assert!(!input.game_dragging());
+        assert!(input.filter(&button(true, 3, 50.0, 0.0)));
+        assert!(input.game_dragging() && input.game_turning() && input.filter(&motion));
+        assert!(input.filter(&button(false, 3, 50.0, 0.0)));
+        assert!(input.game_dragging(), "the game may only now be freeing the mouse");
     }
 
     #[test]
     fn synthetic_and_off_pass_everything() {
         let input = panel();
-        input.captured.store(true, Ordering::Relaxed);
+        input.typing.store(true, Ordering::Relaxed);
         assert!(synthetic(|| input.filter(&key(false, W, 0))));
         input.off.store(true, Ordering::Relaxed);
         assert!(input.filter(&key(true, TAB, GUI_MOD)));
@@ -551,12 +526,12 @@ mod tests {
     fn modifiers_must_match_exactly() {
         let input = panel();
         assert!(input.filter(&key(true, TAB, GUI_MOD | 0x0001)), "Super+Shift+Tab isn't the key");
-        assert!(!input.captured.load(Ordering::Relaxed));
+        assert_eq!(input.take_toggles(), 0);
         assert!(input.filter(&key(true, TAB, 0)));
     }
 
     #[test]
-    fn a_pinned_card_takes_its_clicks_with_the_panel_closed() {
+    fn only_clicks_on_the_panels_things_are_its_own() {
         let input = panel();
         input.set_hits(vec![[100.0, 100.0, 300.0, 200.0]]);
         let mut motion = Event::new(MOUSE_MOTION);
@@ -578,7 +553,7 @@ mod tests {
         input.set_mouse_free(false);
         assert!(input.filter(&button(true, 1, 150.0, 150.0)));
         assert!(input.filter(&button(false, 1, 150.0, 150.0)));
-        // nothing pinned: nothing changes
+        // nothing on screen: nothing changes
         input.set_mouse_free(true);
         input.set_hits(Vec::new());
         input.drain();

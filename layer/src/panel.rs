@@ -78,8 +78,10 @@ pub fn disable(why: &str) {
     }
     note!("the panel is off for this session: {why}");
     VISIBLE.store(false, Ordering::Release);
-    INPUT.captured.store(false, Ordering::Relaxed);
+    INPUT.open.store(false, Ordering::Relaxed);
     INPUT.off.store(true, Ordering::Relaxed);
+    INPUT.typing.store(false, Ordering::Relaxed);
+    sdl::want_text(false);
     // give the mouse back if the panel had it
     sdl::schedule_tick();
 }
@@ -99,7 +101,7 @@ pub fn activate() {
             v: mace_proto::VERSION, pid, video: video_driver(), swapchain: String::new(),
         });
     }
-    pace::start(|| INPUT.captured.load(Ordering::Relaxed));
+    pace::start();
     sdl::schedule_tick();
 }
 
@@ -112,8 +114,6 @@ pub fn visible() -> bool {
 
 /// One frame of the panel, for the renderer.
 pub struct Frame {
-    /// 0..1: how much of the game is blurred (follows the slide).
-    pub blur: f32,
     pub ppp: f32,
     pub primitives: Vec<egui::ClippedPrimitive>,
     pub textures: Deltas,
@@ -152,7 +152,7 @@ fn open_panel(p: &mut Panel) {
     p.ui.folding = false;
     // while closed no frames ran: the slide starts from now, not from the last frame drawn
     p.last = Instant::now();
-    INPUT.captured.store(true, Ordering::Relaxed);
+    INPUT.open.store(true, Ordering::Relaxed);
     p.ui.opened();
     client::send(&ToMace::State);
     client::send(&ToMace::Event { what: "open".into() });
@@ -163,7 +163,7 @@ fn close_panel(p: &mut Panel) {
     p.open = false;
     (p.from, p.way) = (p.progress, 0.0);
     p.ui.folding = true;
-    INPUT.captured.store(false, Ordering::Relaxed);
+    INPUT.open.store(false, Ordering::Relaxed);
     client::send(&ToMace::Event { what: "closed".into() });
 }
 
@@ -202,7 +202,9 @@ pub fn frame(extent: vk::Extent2D) -> Option<Frame> {
     if !showing {
         INPUT.set_hits(Vec::new());
         INPUT.drain();
-        return dump.map(|dump| Frame { blur: 0.0, ppp: 1.0, primitives: Vec::new(), textures: Deltas(Default::default()), dump: Some(dump) });
+        INPUT.typing.store(false, Ordering::Relaxed);
+        sdl::want_text(false);
+        return dump.map(|dump| Frame { ppp: 1.0, primitives: Vec::new(), textures: Deltas(Default::default()), dump: Some(dump) });
     }
     if p.open && p.asked.elapsed().as_secs_f32() >= 1.0 {
         client::send(&ToMace::State);
@@ -218,7 +220,6 @@ pub fn frame(extent: vk::Extent2D) -> Option<Frame> {
         ..Default::default()
     };
     raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
-    let mut escape = false;
     for e in INPUT.drain() {
         match e {
             UiEvent::Move(x, y) => raw.events.push(egui::Event::PointerMoved(egui::pos2(x, y))),
@@ -238,9 +239,6 @@ pub fn frame(extent: vk::Extent2D) -> Option<Frame> {
                 modifiers: egui::Modifiers::NONE,
             }),
             UiEvent::Key { scancode, down, mods } => {
-                if scancode == crate::input::SCANCODE_ESCAPE && down {
-                    escape = true;
-                }
                 let ctrl = mods & mace_proto::MOD_CTRL != 0;
                 let modifiers = egui::Modifiers { alt: mods & mace_proto::MOD_ALT != 0, ctrl,
                                                   shift: mods & mace_proto::MOD_SHIFT != 0, mac_cmd: false, command: ctrl };
@@ -266,14 +264,17 @@ pub fn frame(extent: vk::Extent2D) -> Option<Frame> {
     let progress = p.progress;
     let mut actions = Vec::new();
     let ui = &mut p.ui;
-    let output = p.ctx.run_ui(raw, |root| actions = ui.show(root, progress, &data, escape));
+    let output = p.ctx.run_ui(raw, |root| actions = ui.show(root, progress, &data));
     INPUT.set_hits(ui.hits.iter().map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]).collect());
     for command in &output.platform_output.commands {
         if let egui::OutputCommand::CopyText(text) = command {
             sdl::copy(text.clone());
         }
     }
-    sdl::want_text(p.ctx.egui_wants_keyboard_input());
+    // keys are the game's unless one of the panel's fields is being typed in
+    let typing = p.ctx.egui_wants_keyboard_input();
+    INPUT.typing.store(typing, Ordering::Relaxed);
+    sdl::want_text(typing);
     for action in actions {
         match action {
             Action::Close => close_panel(p),
@@ -284,9 +285,7 @@ pub fn frame(extent: vk::Extent2D) -> Option<Frame> {
         }
     }
     let primitives = p.ctx.tessellate(output.shapes, output.pixels_per_point);
-    // dimmed by the UI; blurred too only when that's asked for
-    let blur = if data.config.as_ref().is_some_and(|c| c.blur) { progress.clamp(0.0, 1.0) } else { 0.0 };
-    Some(Frame { blur, ppp: output.pixels_per_point, primitives, textures: Deltas(output.textures_delta), dump })
+    Some(Frame { ppp: output.pixels_per_point, primitives, textures: Deltas(output.textures_delta), dump })
 }
 
 /// egui's texture changes for one frame. egui insists they're handled; once

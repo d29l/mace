@@ -78,9 +78,6 @@ pub struct Config {
     pub theme: Theme,
     /// Whether "switch to this account's window" can work here.
     pub can_focus: bool,
-    /// Blur the game behind the open panel (otherwise it's only dimmed).
-    #[serde(default)]
-    pub blur: bool,
     /// Frames per second while the window isn't focused; 0 = no limit (Mace
     /// sends 0 to the account you used last).
     #[serde(default)]

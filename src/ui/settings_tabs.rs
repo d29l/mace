@@ -93,16 +93,12 @@ impl GlobalSettings {
         page.add(&group);
         let panel = adw::SwitchRow::builder().title("Show the panel").active(s.panel).build();
         let key = adw::EntryRow::builder().title("Key (e.g. INSERT, SHIFT + F1)").text(&s.overlay_key).build();
-        let blur = adw::SwitchRow::builder().title("Blur the game behind it").active(s.panel_blur).build();
         group.add(&panel);
         group.add(&key);
-        group.add(&blur);
         panel.connect_active_notify({ let c = changed.clone(); move |_| c() });
         key.connect_changed({ let c = changed.clone(); move |_| c() });
-        blur.connect_active_notify({ let c = changed.clone(); move |_| c() });
         self.saver(move |t| t.panel = panel.is_active());
         self.saver(move |t| t.overlay_key = key.text().trim().to_string());
-        self.saver(move |t| t.panel_blur = blur.is_active());
 
         let group = adw::PreferencesGroup::builder().title("Frame rate").build();
         page.add(&group);

@@ -294,7 +294,7 @@ fn config(me: &str) -> Config {
     // the game you used last keeps its full frame rate even while you're in another app
     let background_fps = if last_focused().as_deref() == Some(me) { 0 } else { s.background_fps.min(u32::MAX as u64) as u32 };
     Config { me: me.to_string(), key: parse_key(&s.overlay_key).unwrap_or_default(), theme: theme(),
-             can_focus: *processes::HYPRLAND, blur: s.panel_blur, background_fps, anti_afk: s.anti_afk,
+             can_focus: *processes::HYPRLAND, background_fps, anti_afk: s.anti_afk,
              hide_tab_out: s.hide_tab_out, pins: pins() }
 }
 

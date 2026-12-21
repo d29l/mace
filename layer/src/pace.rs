@@ -106,15 +106,15 @@ pub fn hold(last: Option<Instant>, now: Instant, fps: u32) -> Duration {
 }
 
 /// Whether presents are slowed right now.
-fn throttled(panel_open: bool) -> Option<u32> {
+fn throttled() -> Option<u32> {
     let fps = BACKGROUND_FPS.load(Ordering::Relaxed);
-    (fps > 0 && !panel_open && !FOCUSED.load(Ordering::Relaxed)).then_some(fps)
+    (fps > 0 && !FOCUSED.load(Ordering::Relaxed)).then_some(fps)
 }
 
 /// Called before each of the game's presents: waits out the rest of the frame
 /// when the window is in the background.
-pub fn before_present(panel_open: bool) {
-    let Some(fps) = throttled(panel_open) else {
+pub fn before_present() {
+    let Some(fps) = throttled() else {
         if BACKGROUND_FPS.load(Ordering::Relaxed) > 0 {
             *LAST_PRESENT.lock().unwrap() = Some(Instant::now());
         }
@@ -128,10 +128,10 @@ pub fn before_present(panel_open: bool) {
     *LAST_PRESENT.lock().unwrap() = Some(Instant::now());
 }
 
-/// A nudge is due when anti-AFK is on, the panel is closed, and neither the
-/// player nor a nudge has touched the game for `idle`.
-pub fn nudge_due(enabled: bool, panel_open: bool, last_input: u64, last_nudge: u64, now: u64, idle: Duration) -> bool {
-    enabled && !panel_open && now.saturating_sub(last_input.max(last_nudge)) >= idle.as_millis() as u64
+/// A nudge is due when anti-AFK is on, and neither the player nor a nudge
+/// has touched the game for `idle`.
+pub fn nudge_due(enabled: bool, last_input: u64, last_nudge: u64, now: u64, idle: Duration) -> bool {
+    enabled && now.saturating_sub(last_input.max(last_nudge)) >= idle.as_millis() as u64
 }
 
 fn wake() {
@@ -144,7 +144,7 @@ fn wake() {
 
 /// Start watching (once per process): tells Mace when this window gains
 /// focus, and asks the main thread for a nudge when the game sits idle.
-pub fn start(panel_open: fn() -> bool) {
+pub fn start() {
     let (sender, receiver) = mpsc::channel::<()>();
     if WAKE.set(Mutex::new(sender)).is_err() {
         return;
@@ -164,7 +164,7 @@ pub fn start(panel_open: fn() -> bool) {
                 told = client::send(&ToMace::Event { what: "focused".into() });
             }
             let now = now_ms();
-            let due = nudge_due(ANTI_AFK.load(Ordering::Relaxed), panel_open(), LAST_INPUT.load(Ordering::Relaxed),
+            let due = nudge_due(ANTI_AFK.load(Ordering::Relaxed), LAST_INPUT.load(Ordering::Relaxed),
                                 LAST_NUDGE.load(Ordering::Relaxed), now, idle_limit());
             if due {
                 LAST_NUDGE.store(now, Ordering::Relaxed);
@@ -194,15 +194,14 @@ mod tests {
     fn nudges_come_only_after_quiet() {
         let idle = Duration::from_secs(300);
         let minute = 60_000;
-        assert!(!nudge_due(true, false, 0, 0, 4 * minute, idle));
-        assert!(nudge_due(true, false, 0, 0, 5 * minute, idle));
-        // off, or the panel is open
-        assert!(!nudge_due(false, false, 0, 0, 30 * minute, idle));
-        assert!(!nudge_due(true, true, 0, 0, 30 * minute, idle));
+        assert!(!nudge_due(true, 0, 0, 4 * minute, idle));
+        assert!(nudge_due(true, 0, 0, 5 * minute, idle));
+        // off
+        assert!(!nudge_due(false, 0, 0, 30 * minute, idle));
         // the player was here a minute ago
-        assert!(!nudge_due(true, false, 29 * minute, 0, 30 * minute, idle));
+        assert!(!nudge_due(true, 29 * minute, 0, 30 * minute, idle));
         // the last nudge counts like input: one every five minutes, not every check
-        assert!(!nudge_due(true, false, 0, 26 * minute, 30 * minute, idle));
-        assert!(nudge_due(true, false, 0, 25 * minute, 30 * minute, idle));
+        assert!(!nudge_due(true, 0, 26 * minute, 30 * minute, idle));
+        assert!(nudge_due(true, 0, 25 * minute, 30 * minute, idle));
     }
 }

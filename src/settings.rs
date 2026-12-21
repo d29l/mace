@@ -81,8 +81,6 @@ pub struct Settings {
     pub loading_screen: bool,
     /// The in-game panel, drawn inside Roblox.
     pub panel: bool,
-    /// Blur the game behind the open panel; otherwise it's only dimmed.
-    pub panel_blur: bool,
     /// Frames per second for Roblox windows you aren't using (all but the last one focused); 0 = no limit.
     pub background_fps: u64,
     /// Nudge idle games now and then so Roblox doesn't kick them after 20 minutes.
@@ -127,7 +125,6 @@ impl Default for Settings {
             extra_env: Map::new(),
             loading_screen: true,
             panel: true,
-            panel_blur: false,
             background_fps: 10,
             anti_afk: false,
             hide_tab_out: false,
@@ -304,7 +301,6 @@ impl Settings {
             extra_env: clean_env(get("extra_env")),
             loading_screen: truthy(get("loading_screen"), d.loading_screen),
             panel: truthy(get("panel"), d.panel),
-            panel_blur: truthy(get("panel_blur"), d.panel_blur),
             background_fps: as_u64(get("background_fps"), d.background_fps).min(1000),
             anti_afk: truthy(get("anti_afk_opt_in"), d.anti_afk),
             hide_tab_out: truthy(get("hide_tab_out"), d.hide_tab_out),

@@ -177,7 +177,7 @@ A plugin that only sometimes has something to show (a player, while nothing
 plays) sets `idle`, and its widget goes away until it sets it back; the player
 doesn't have to turn it off and on.
 
-- `mace.bar.close()` closes the bar, as Mace does after a join.
+- `mace.bar.close()` closes the bar.
 - `mace.refresh()` draws the open menu again (after a timer changed something).
   Mace already redraws it after any of its controls is used, and after a
   request's answer comes. A redraw that comes out the same isn't sent to the
