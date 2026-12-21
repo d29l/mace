@@ -1,13 +1,13 @@
-//! The panel: a bar floating at the top of the game (who you're playing as,
-//! this server, then icon buttons: rejoin and copy the link; servers, recent
-//! games and alts; Mace Settings) with drop-downs under it, and toasts.
+//! The panel: a dock at the bottom of the game with one icon per page (you and
+//! this server, the server list, recent games, alts, plugins) and a few that act
+//! at once (rejoin, copy the link, Mace Settings), its pages, and toasts.
 //! Everything shown comes from Mace; every button is a request to Mace (or a
 //! copy to the clipboard, done right here).
 //!
-//! Layout follows the usual rules for toolbars: an 8-point grid, icon buttons
-//! with tooltips, evenly spaced, settings at the trailing end, 40-point
-//! targets, inner corners following the outer ones, and no borders (a soft
-//! shadow lifts things off the game).
+//! The open page's icon shows its name, and the page stands over it. A dot
+//! under an icon: something in there is on. The dock is dragged by the white
+//! bar at its top, or by any icon, and snaps back near its usual place; a click
+//! on the white bar folds it away, and it comes back with the page it had.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,17 +21,30 @@ use crate::client::{self, Avatar};
 #[path = "blocks.rs"]
 mod blocks;
 
-/// Where the bar sits: its top edge and height (points).
-pub const BAR_TOP: f32 = 16.0;
-pub const BAR_HEIGHT: f32 = 64.0;
-const BAR_WIDEST: f32 = 920.0;
-const BAR_RADIUS: u8 = 24;
-/// Space between the bar's edge and what's in it; with 40-point controls in a
-/// 64-point bar it's the same all round.
-const INSET: f32 = 12.0;
-const CONTROL: f32 = 40.0;
-/// Space between the bar's buttons, the same everywhere.
-const BUTTON_GAP: f32 = 4.0;
+/// The bar's height, and how far it's off the bottom edge (points).
+pub const BAR_HEIGHT: f32 = 56.0;
+pub const BAR_BOTTOM: f32 = 12.0;
+/// The corners of the bar and the pages, and of everything on them.
+const RADIUS: u8 = 20;
+const INNER_RADIUS: u8 = 10;
+/// An icon's room along the bar, and the bar's ends.
+const ITEM: f32 = 48.0;
+const MARGIN: f32 = 6.0;
+/// How far a page stands off the bar, and the tallest it gets.
+const PAGE_GAP: f32 = 10.0;
+const PAGE_HEIGHT: f32 = 500.0;
+/// Toasts' distance from the top.
+const TOAST_TOP: f32 = 12.0;
+/// How long things take to slide into a new shape, in seconds.
+const SLIDE: f64 = 0.12;
+/// Let go this close to its usual place, the bar goes back there.
+const SNAP: f32 = 28.0;
+/// Let go moving down this fast (points a second), it's put away.
+const FLICK: f32 = 1500.0;
+/// The most time between the two clicks of a double click.
+const DOUBLE_CLICK: f64 = 0.35;
+/// The pin that says where the bar was dragged to (its middle and its top, as parts of the screen).
+const BAR_PIN: &str = "bar";
 /// How long a toast stays, in seconds.
 const TOAST_SECONDS: f32 = 4.5;
 /// How long a page of servers may take before it counts as lost.
@@ -100,8 +113,12 @@ pub fn setup(ctx: &egui::Context) {
         style.spacing.item_spacing = vec2(8.0, 8.0);
         style.spacing.scroll.bar_width = 4.0;
         style.spacing.scroll.floating = true;
-        // tooltips come up quickly: the buttons are icons, and they say what each does
-        style.interaction.tooltip_delay = 0.15;
+        // a tooltip takes a moment; once one has shown, the next along the bar shows at once
+        style.interaction.tooltip_delay = 0.45;
+        style.interaction.tooltip_grace_time = 0.5;
+        style.visuals.menu_corner_radius = CornerRadius::same(INNER_RADIUS);
+        style.visuals.window_stroke = egui::Stroke::NONE;
+        style.spacing.menu_margin = egui::Margin::symmetric(10, 7);
     });
 }
 
@@ -123,9 +140,58 @@ fn ease(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
+/// `to`, eased into from whatever it was before (the first time: at once).
+fn tween(ctx: &egui::Context, id: egui::Id, to: f32, seconds: f64) -> f32 {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| {
+        let (from, target, start) = d.get_temp_mut_or_insert_with(id, || (to, to, now - seconds));
+        let at = |from: f32, to: f32, start: f64| from + (to - from) * ease(((now - start) / seconds) as f32);
+        if *target != to {
+            *from = at(*from, *target, *start);
+            *target = to;
+            *start = now;
+        }
+        at(*from, *target, *start)
+    })
+}
+
+/// Where the pointer goes when the game gives it up: the middle of the bar, as last drawn.
+static BAR_AT: std::sync::Mutex<Option<egui::Pos2>> = std::sync::Mutex::new(None);
+
+pub fn pointer_home(width: f32, height: f32) -> (f32, f32) {
+    let at = BAR_AT.lock().unwrap().unwrap_or(pos2(width / 2.0, height - BAR_BOTTOM - BAR_HEIGHT / 2.0));
+    (at.x.clamp(0.0, width), at.y.clamp(0.0, height))
+}
+
+/// The white bar things are dragged by, `width` wide; `bend` (points) pulls its middle down, or up below 0.
+fn handle(painter: &egui::Painter, at: egui::Pos2, width: f32, bend: f32, ink: Color32) {
+    if bend.abs() < 0.3 {
+        painter.rect_filled(Rect::from_center_size(at, vec2(width, 5.0)), CornerRadius::same(3), ink);
+        return;
+    }
+    let (left, right) = (pos2(at.x - width / 2.0 + 2.5, at.y - bend / 2.0), pos2(at.x + width / 2.0 - 2.5, at.y - bend / 2.0));
+    let middle = pos2(at.x, at.y + bend / 2.0);
+    for (a, b) in [(left, middle), (middle, right)] {
+        painter.line_segment([a, b], egui::Stroke::new(5.0, ink));
+    }
+    for end in [left, middle, right] {
+        painter.circle_filled(end, 2.2, ink);
+    }
+}
+
+/// A tooltip at the pointer.
+fn tip(response: Response, text: &str) -> Response {
+    response.on_hover_text_at_pointer(egui::RichText::new(text).font(bold(13.0)))
+}
+
+/// What a row lies on.
+fn row_back(ui: &EUi, c: Colors, rect: Rect, hovered: bool) {
+    ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), if hovered { c.hover } else { c.surface });
+}
+
 /// What lifts the bar, menus and toasts off the game, instead of a border.
 fn shadow() -> egui::Shadow {
-    egui::Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(110) }
+    egui::Shadow { offset: [0, 5], blur: 22, spread: 2, color: Color32::from_black_alpha(130) }
 }
 
 /// One line of text, cut with "…" to fit `width`.
@@ -136,13 +202,9 @@ fn line(painter: &egui::Painter, text: &str, font: FontId, color: Color32, width
     painter.layout_job(job)
 }
 
-/// A title over a quieter line, centred on `mid`, from `x`, at most `width` wide.
-fn two_lines(painter: &egui::Painter, c: Colors, x: f32, mid: f32, width: f32, title: &str, below: &str) {
-    two_lines_at(painter, c, x, mid, width, title, below, 15.0);
-}
-
-/// The same, with the title at `size`. Drawn, not laid out as widgets: nothing
-/// in it takes the pointer from the row or bar it's on.
+/// A title at `size` over a quieter line, centred on `mid`, from `x`, at most
+/// `width` wide. Drawn, not laid out as widgets: nothing in it takes the
+/// pointer from the row it's on.
 #[allow(clippy::too_many_arguments)]
 fn two_lines_at(painter: &egui::Painter, c: Colors, x: f32, mid: f32, width: f32, title: &str, below: &str, size: f32) {
     let top = line(painter, title, bold(size), c.text, width);
@@ -159,8 +221,10 @@ fn two_lines_at(painter: &egui::Painter, c: Colors, x: f32, mid: f32, width: f32
 }
 
 /// The theme as colours.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Colors {
+    /// The top of a page: darker than what its rows lie on.
+    head: Color32,
     background: Color32,
     surface: Color32,
     hover: Color32,
@@ -174,6 +238,7 @@ struct Colors {
 impl Colors {
     fn of(t: &Theme) -> Colors {
         Colors {
+            head: color(&t.background).lerp_to_gamma(Color32::BLACK, 0.5),
             background: color(&t.background), surface: color(&t.surface), hover: color(&t.surface_hover),
             text: color(&t.text), subtext: color(&t.subtext), accent: color(&t.accent),
             on_accent: color(&t.on_accent), danger: color(&t.danger),
@@ -350,67 +415,38 @@ fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
 }
 
 /// A smaller round icon button (24 points, a 16-point icon), for a card's slim strip.
-fn small_icon_button(ui: &mut EUi, c: Colors, icon: Icon, tip: &str, tint: Option<Color32>) -> Response {
+fn small_icon_button(ui: &mut EUi, c: Colors, icon: Icon, text: &str, tint: Option<Color32>) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
     if response.hovered() {
         ui.painter().circle_filled(rect.center(), 12.0, c.hover);
     }
     paint_icon(ui.painter(), Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), icon, tint.unwrap_or(c.text));
-    response.on_hover_text(tip)
+    tip(response, text)
 }
 
-/// A round icon button (32 points, a 20-point icon) for rows and headers.
-fn icon_button(ui: &mut EUi, c: Colors, icon: Icon, tip: &str, tint: Option<Color32>) -> Response {
+/// An icon button (32 points, a 20-point icon) for rows and headers: quiet until pointed at.
+fn icon_button(ui: &mut EUi, c: Colors, icon: Icon, text: &str, tint: Option<Color32>) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-    if response.hovered() {
-        ui.painter().circle_filled(rect.center(), 16.0, c.hover);
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), c.hover.lerp_to_gamma(c.text, 0.08));
     }
-    paint_icon(ui.painter(), Rect::from_center_size(rect.center(), vec2(20.0, 20.0)), icon, tint.unwrap_or(c.text));
-    response.on_hover_text(tip)
+    let ink = tint.unwrap_or(if hovered { c.text } else { c.subtext });
+    paint_icon(ui.painter(), Rect::from_center_size(rect.center(), vec2(20.0, 20.0)), icon, ink);
+    tip(response, text)
 }
 
-/// A button in the bar.
-struct BarButton {
-    salt: String,
+/// An icon in the dock.
+struct Item {
+    key: &'static str,
+    label: &'static str,
     icon: Icon,
-    tip: String,
-    /// Its drop-down is open.
-    selected: bool,
-    enabled: bool,
-    /// Counts something, in a small pill at its top right.
-    badge: Option<usize>,
-}
-
-/// A bar button: a 24-point icon in a round 40-point target, flat until
-/// hovered and filled while its drop-down is open.
-fn bar_button(ui: &mut EUi, c: Colors, rect: Rect, b: &BarButton) -> Response {
-    let BarButton { icon, selected, enabled, badge, .. } = *b;
-    let response = ui.interact(rect, ui.scope_id().with(&b.salt), if enabled { Sense::click() } else { Sense::hover() });
-    let painter = ui.painter();
-    let fill = if selected {
-        Some(c.hover.lerp_to_gamma(c.text, 0.18))
-    } else if enabled && response.is_pointer_button_down_on() {
-        Some(c.hover.lerp_to_gamma(c.text, 0.1))
-    } else if enabled && response.hovered() {
-        Some(c.hover)
-    } else {
-        None
-    };
-    if let Some(fill) = fill {
-        painter.circle_filled(rect.center(), rect.width() / 2.0, fill);
-    }
-    let ink = if enabled { c.text } else { c.subtext.gamma_multiply(0.45) };
-    paint_icon(painter, Rect::from_center_size(rect.center(), vec2(24.0, 24.0)), icon, ink);
-    if let Some(n) = badge.filter(|n| *n > 0) {
-        let digits = painter.layout_no_wrap(n.to_string(), bold(10.5), c.on_accent);
-        let pill = Rect::from_min_size(pos2(rect.center().x + 3.0, rect.min.y + 3.0),
-                                       vec2(16.0f32.max(digits.size().x + 8.0), 16.0));
-        // a ring of the bar's colour keeps it off the icon
-        painter.rect_filled(pill.expand(2.0), CornerRadius::same(10), c.background);
-        painter.rect_filled(pill, CornerRadius::same(8), if enabled { c.accent } else { c.subtext });
-        painter.galley(pill.center() - digits.size() / 2.0, digits, c.on_accent);
-    }
-    response.on_hover_text(&b.tip)
+    /// The page it opens (none: it acts at once).
+    page: Option<Card>,
+    /// Not there now: it takes no room.
+    off: bool,
+    /// Something in there is on.
+    lit: bool,
 }
 
 /// A small text button (chips in the server list).
@@ -445,10 +481,6 @@ impl PluginAt<'_> {
 
 fn small(ui: &mut EUi, c: Colors, text: &str) {
     ui.add(egui::Label::new(egui::RichText::new(text).font(regular(12.5)).color(c.subtext)).truncate());
-}
-
-fn title(ui: &mut EUi, c: Colors, text: &str, size: f32) {
-    ui.add(egui::Label::new(egui::RichText::new(text).font(bold(size)).color(c.text)).truncate());
 }
 
 fn heading(ui: &mut EUi, c: Colors, text: &str) {
@@ -506,23 +538,11 @@ fn status(a: &Account, here: Option<&str>) -> String {
     text
 }
 
-/// Which drop-down hangs under the bar.
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Drop {
-    #[default]
-    None,
-    Servers,
-    Alts,
-    Games,
-    /// A plugin's menu (which one: `Ui::plugin_drop`).
-    Plugin,
-    /// The plugins' list: their widgets, on screen or not.
-    Plugins,
-}
-
-/// What a drop-down shows. Pinned, it stays on screen while the panel is closed.
+/// A page. Pinned, it stays on screen while the panel is closed.
 #[derive(Clone, PartialEq)]
 enum Card {
+    /// Who you're playing as, and where.
+    Home,
     Servers,
     Alts,
     Games,
@@ -533,6 +553,7 @@ enum Card {
 impl Card {
     fn id(&self) -> String {
         match self {
+            Card::Home => "home".into(),
             Card::Servers => "servers".into(),
             Card::Alts => "alts".into(),
             Card::Games => "games".into(),
@@ -543,6 +564,7 @@ impl Card {
 
     fn from_id(id: &str) -> Option<Card> {
         Some(match id {
+            "home" => Card::Home,
             "servers" => Card::Servers,
             "alts" => Card::Alts,
             "games" => Card::Games,
@@ -555,8 +577,29 @@ impl Card {
     }
 
     fn width(&self) -> f32 {
-        if *self == Card::Servers { 520.0 } else { 440.0 }
+        match self {
+            Card::Servers => 480.0,
+            Card::Plugin(..) => 440.0,
+            _ => 360.0,
+        }
     }
+}
+
+/// Where a card is drawn, and the room it has there.
+#[derive(Clone, Copy)]
+enum Place {
+    /// Standing on the bottom of its room, as tall as it needs.
+    Over(Rect),
+    /// Hanging from the top of its room, as tall as it needs.
+    Under(Rect),
+    /// Filling its room.
+    Fixed(Rect),
+}
+
+/// Where a page on the bar stands: the bar, and the middle of the page's icon.
+struct Stand {
+    bar: Rect,
+    icon: f32,
 }
 
 /// A pinned card can't be made smaller than this.
@@ -585,15 +628,32 @@ struct Toast {
 
 #[derive(Default)]
 pub struct Ui {
-    drop: Drop,
+    /// The page on the bar.
+    page: Option<Card>,
+    /// The panel is closing: the page is gone at once, the bar slides out.
+    pub folding: bool,
+    /// Just opened, maybe with the page it had: what's on it is asked for again.
+    reopened: bool,
+    /// Where the bar was dragged to (its middle and top, as parts of the screen); none: its usual place.
+    moved: Option<egui::Vec2>,
+    /// The bar is being dragged: where it was held, and where it was before.
+    held: Option<(egui::Vec2, Option<egui::Vec2>)>,
+    /// On its way back to its usual place: since when, and from where.
+    returning: Option<(f64, egui::Pos2)>,
+    /// When the moved bar's white bar was clicked: a second click sends it home, none folds it.
+    handle_clicked: Option<f64>,
+    /// How tall each page's contents were last.
+    heights: HashMap<String, f32>,
+    /// The colours the tooltips have.
+    styled: Option<Colors>,
+    #[cfg(test)]
+    spots: HashMap<String, Rect>,
     next_id: u64,
     /// Mute states shown before Mace confirms them.
     muted: HashMap<String, (bool, Instant)>,
     avatars: HashMap<String, (Avatar, egui::TextureHandle)>,
     browser: Browser,
     toasts: Vec<Toast>,
-    /// The plugin and button whose menu `Drop::Plugin` is.
-    plugin_drop: Option<(String, String)>,
     /// The plugin menus Mace was last told are showing (open, or pinned).
     told_open: Vec<(String, String)>,
     /// What's pinned, and where: Mace's (from the config), changed here first.
@@ -618,7 +678,9 @@ pub struct Ui {
 
 impl Ui {
     pub fn opened(&mut self) {
-        self.drop = Drop::None;
+        self.reopened = true;
+        self.handle_clicked = None;
+        self.held = None;
     }
 
     /// Toasts still on screen (or new ones to show).
@@ -661,7 +723,7 @@ impl Ui {
                     .paint_at(ui, rect);
             }
             None => {
-                ui.painter().circle_filled(rect.center(), rect.width() / 2.0, c.hover);
+                ui.painter().circle_filled(rect.center(), rect.width() / 2.0, c.hover.lerp_to_gamma(c.text, 0.08));
                 let initial = a.name.chars().next().unwrap_or('?').to_uppercase().to_string();
                 ui.painter().text(rect.center(), Align2::CENTER_CENTER, initial, bold(rect.width() * 0.42), c.text);
             }
@@ -681,28 +743,22 @@ impl Ui {
         self.run(actions, &["mute", &a.id, if now_muted { "on" } else { "off" }]);
     }
 
-    fn open_drop(&mut self, drop: Drop) {
-        // a pinned one is out already
-        let pinned = match drop {
-            Drop::Servers => self.is_pinned("servers"),
-            Drop::Alts => self.is_pinned("alts"),
-            Drop::Games => self.is_pinned("games"),
-            _ => false,
-        };
-        self.drop = if self.drop == drop || pinned { Drop::None } else { drop };
+    /// An icon was clicked: its page opens, or closes. One pinned somewhere is turned on and off there.
+    fn open_page(&mut self, card: Card, actions: &mut Vec<Action>) {
+        if self.is_pinned(&card.id()) {
+            self.toggle_shown(&card.id(), actions);
+        } else if self.page.as_ref() == Some(&card) {
+            self.page = None;
+        } else {
+            self.heights.remove(&card.id());
+            self.page = Some(card);
+        }
     }
 
-    fn open_plugin(&mut self, plugin: &str, button: &str) {
-        if self.is_pinned(&Card::Plugin(plugin.into(), button.into()).id()) {
-            return;
-        }
-        let this = Some((plugin.to_string(), button.to_string()));
-        if self.drop == Drop::Plugin && self.plugin_drop == this {
-            self.drop = Drop::None;
-        } else {
-            self.drop = Drop::Plugin;
-            self.plugin_drop = this;
-        }
+    /// The panel closes for good: nothing comes back with it.
+    fn close(&mut self, actions: &mut Vec<Action>) {
+        self.page = None;
+        actions.push(Action::Close);
     }
 
     /// A plugin's picture as a white mask, to be tinted like the built-in icons.
@@ -731,18 +787,6 @@ impl Ui {
         Icon::Named("extension")
     }
 
-    /// The drop-down open now, as a card.
-    fn current_card(&self) -> Option<Card> {
-        match self.drop {
-            Drop::None => None,
-            Drop::Servers => Some(Card::Servers),
-            Drop::Alts => Some(Card::Alts),
-            Drop::Games => Some(Card::Games),
-            Drop::Plugins => Some(Card::Plugins),
-            Drop::Plugin => self.plugin_drop.clone().map(|(p, b)| Card::Plugin(p, b)),
-        }
-    }
-
     fn is_pinned(&self, id: &str) -> bool {
         self.pins.iter().any(|p| p.id == id)
     }
@@ -754,6 +798,7 @@ impl Ui {
             self.seen_pins = Some(config.pins.clone());
             if !self.dragging {
                 self.pins = config.pins.clone();
+                self.moved = self.pins.iter().find(|p| p.id == BAR_PIN).map(|p| vec2(p.x, p.y));
             }
         }
     }
@@ -763,6 +808,15 @@ impl Ui {
         self.pins.retain(|p| p.id != id);
         if let Some(at) = at {
             self.pins.push(Pin { id: id.into(), x: at.x, y: at.y, w: 0.0, h: 0.0, hidden: false });
+        }
+        actions.push(Action::Send(ToMace::Pins { pins: self.pins.clone() }));
+    }
+
+    /// Have Mace remember where the bar is (as a pin that's never shown).
+    fn save_bar(&mut self, actions: &mut Vec<Action>) {
+        self.pins.retain(|p| p.id != BAR_PIN);
+        if let Some(at) = self.moved {
+            self.pins.push(Pin { id: BAR_PIN.into(), x: at.x, y: at.y, w: 0.0, h: 0.0, hidden: true });
         }
         actions.push(Action::Send(ToMace::Pins { pins: self.pins.clone() }));
     }
@@ -778,10 +832,8 @@ impl Ui {
     /// Tell Mace which plugin menus are showing (open or pinned), when that changes.
     fn tell_plugin_menu(&mut self, open: bool, d: &Snapshot, actions: &mut Vec<Action>) {
         // a plugin whose button went away closes its menu
-        if let Some(card) = self.current_card()
-            && !Self::card_exists(&card, d)
-        {
-            self.drop = Drop::None;
+        if self.page.as_ref().is_some_and(|card| !Self::card_exists(card, d)) {
+            self.page = None;
         }
         let mut now: Vec<(String, String)> = self.pins.iter().filter(|p| !p.hidden).filter_map(|p| match Card::from_id(&p.id) {
             Some(Card::Plugin(plugin, button)) if Self::card_exists(&Card::Plugin(plugin.clone(), button.clone()), d) => {
@@ -789,11 +841,11 @@ impl Ui {
             }
             _ => None,
         }).collect();
-        if open && self.drop == Drop::Plugin
-            && let Some(shown) = self.plugin_drop.clone()
-            && !now.contains(&shown)
+        if open
+            && let Some(Card::Plugin(plugin, button)) = self.page.clone()
+            && !now.contains(&(plugin.clone(), button.clone()))
         {
-            now.push(shown);
+            now.push((plugin, button));
         }
         // an open says the room it has, when that's known already
         let sizes = self.sizes.clone();
@@ -815,8 +867,8 @@ impl Ui {
         self.told_open = now;
     }
 
-    /// Draw the panel; `progress` (0..1, eased) is how far the bar has come in
-    /// (0: closed, when only toasts are drawn).
+    /// Draw the panel; `progress` is how far the bar has come in, eased (0:
+    /// closed, when only toasts and pins are drawn; it goes a little over 1 on the way in).
     pub fn show(&mut self, root: &mut EUi, progress: f32, d: &Snapshot, escape: bool) -> Vec<Action> {
         let mut actions = Vec::new();
         for (title, body) in &d.toasts {
@@ -837,8 +889,8 @@ impl Ui {
             actions.push(Action::Close);
         }
         if escape {
-            if self.drop != Drop::None {
-                self.drop = Drop::None;
+            if self.page.is_some() {
+                self.page = None;
             } else {
                 actions.push(Action::Close);
             }
@@ -847,6 +899,13 @@ impl Ui {
         let c = Colors::of(&theme);
         let ctx = root.ctx().clone();
         let screen = ctx.content_rect();
+        if self.styled != Some(c) {
+            self.styled = Some(c);
+            ctx.all_styles_mut(|style| {
+                style.visuals.window_fill = c.surface;
+                style.visuals.override_text_color = Some(c.text);
+            });
+        }
 
         self.hits.clear();
         self.screen = Some(root.ctx().content_rect());
@@ -860,27 +919,36 @@ impl Ui {
                 .fixed_pos(screen.min)
                 .show(&ctx, |ui| {
                     let response = ui.allocate_rect(screen, Sense::click());
-                    ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha((110.0 * progress) as u8));
+                    ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha((110.0 * progress.min(1.0)) as u8));
                     if response.clicked() {
                         actions.push(Action::Close);
                     }
                 });
         }
         if open {
-            // comes down from above the top edge, fading in on the way
-            let slide = progress;
-            let opacity = (slide * 1.6).min(1.0);
-            let width = BAR_WIDEST.min(screen.width() - 48.0).max(300.0);
-            let top = screen.min.y + BAR_TOP - (1.0 - slide) * (BAR_HEIGHT + BAR_TOP + 16.0);
-            let bar = Rect::from_min_size(pos2(screen.center().x - width / 2.0, top), vec2(width, BAR_HEIGHT));
-            self.bar(&ctx, c, d, bar, opacity, &mut actions);
-            if open && let Some(card) = self.current_card().filter(|card| !self.is_pinned(&card.id())) {
-                // hangs from the bar's trailing end, under the buttons that open it
-                let w = f32::min(card.width(), bar.width());
-                let at = pos2(bar.max.x - w, bar.max.y + 8.0);
-                // never down to the bottom edge, where toasts show while the bar is open
-                let room = (screen.max.y - at.y - 120.0).clamp(160.0, 600.0);
-                self.card(&ctx, c, d, &card, Rect::from_min_size(at, vec2(w, room)), false, opacity, &mut actions);
+            if std::mem::take(&mut self.reopened)
+                && self.page == Some(Card::Servers)
+                && let Some(server) = d.me().and_then(|me| me.server)
+            {
+                self.browse(&mut actions, &server.place);
+            }
+            let stand = self.dock(&ctx, c, d, screen, progress, &mut actions);
+            if !self.folding && let Some(card) = self.page.clone().filter(|card| !self.is_pinned(&card.id())) {
+                let w = card.width().min(screen.width() - 16.0);
+                // over its icon, within the bar's ends; one wider than the bar over its middle
+                let x = if w >= stand.bar.width() { stand.bar.center().x - w / 2.0 }
+                        else { (stand.icon - w / 2.0).clamp(stand.bar.min.x, stand.bar.max.x - w) };
+                let x = x.min(screen.max.x - w - 8.0).max(screen.min.x + 8.0).round();
+                let place = if stand.bar.center().y < screen.center().y {
+                    let y = stand.bar.max.y + PAGE_GAP;
+                    let h = (screen.max.y - y - 12.0).clamp(160.0, PAGE_HEIGHT);
+                    Place::Under(Rect::from_min_size(pos2(x, y), vec2(w, h)))
+                } else {
+                    let y = stand.bar.min.y - PAGE_GAP;
+                    let h = (y - screen.min.y - 12.0).clamp(160.0, PAGE_HEIGHT);
+                    Place::Over(Rect::from_min_size(pos2(x, y - h), vec2(w, h)))
+                };
+                self.card(&ctx, c, d, &card, place, &mut actions);
             }
         }
         // what's pinned stays where it was put (inside the screen), the panel open or not
@@ -896,155 +964,323 @@ impl Ui {
             let fixed = pin.h > 0.0;
             let h = if fixed { pin.h.clamp(MIN_CARD.y, (screen.max.y - y - 8.0).max(MIN_CARD.y)) }
                     else { (screen.max.y - y - 16.0).clamp(120.0, 600.0) };
-            self.card(&ctx, c, d, &card, Rect::from_min_size(pos2(x, y), vec2(w, h)), fixed, 1.0, &mut actions);
+            let room = Rect::from_min_size(pos2(x, y), vec2(w, h));
+            self.card(&ctx, c, d, &card, if fixed { Place::Fixed(room) } else { Place::Under(room) }, &mut actions);
         }
         self.tell_plugin_menu(progress > 0.0, d, &mut actions);
-        self.draw_toasts(&ctx, c, screen, progress > 0.0);
+        self.draw_toasts(&ctx, c, screen);
         actions
     }
 
-    fn bar(&mut self, ctx: &egui::Context, c: Colors, d: &Snapshot, bar: Rect, opacity: f32, actions: &mut Vec<Action>) {
-        egui::Area::new(egui::Id::unique("mace-bar")).order(egui::Order::Foreground).fade_in(false).constrain(false)
-            .fixed_pos(bar.min)
-            .show(ctx, |ui| {
-                ui.set_opacity(opacity);
-                let painter = ui.painter().clone();
-                painter.add(shadow().as_shape(bar, CornerRadius::same(BAR_RADIUS)));
-                painter.rect_filled(bar, CornerRadius::same(BAR_RADIUS), c.background);
-                // clicks on the bar's empty parts aren't clicks on the game
-                let _ = ui.allocate_rect(bar, Sense::click());
-                let mid = bar.center().y;
-                let avatar = Rect::from_center_size(pos2(bar.min.x + INSET + CONTROL / 2.0, mid), vec2(CONTROL, CONTROL));
-                let text_left = avatar.max.x + 12.0;
-
-                let Some(me) = d.me() else {
-                    painter.circle_filled(avatar.center(), CONTROL / 2.0, c.hover);
-                    painter.text(avatar.center(), Align2::CENTER_CENTER, "M", bold(16.0), c.text);
-                    two_lines(&painter, c, text_left, mid, bar.max.x - INSET - text_left, "Mace",
-                              if d.connected { "Loading…" } else { "Connecting to Mace…" });
-                    return;
-                };
-                self.paint_avatar(ui, c, &me, avatar, &d.avatars);
-
-                // the actions, evenly spaced from the trailing end: Mace Settings, alts,
-                // recent games, servers, copy this server's link, rejoin
-                let in_game = me.server.is_some();
-                let alts = d.state.as_ref().map_or(0, |s| s.accounts.iter().filter(|a| a.id != me.id && a.running).count());
-                // a pinned card's button shows it's out
-                let open = |drop: Drop| self.drop == drop || match drop {
-                    Drop::Servers => self.is_shown("servers"),
-                    Drop::Alts => self.is_shown("alts"),
-                    Drop::Games => self.is_shown("games"),
-                    _ => false,
-                };
-                let button = |salt: &str, icon, tip: &str, selected, enabled, badge| BarButton {
-                    salt: salt.into(), icon, tip: tip.into(), selected, enabled, badge };
-                let mut buttons = vec![
-                    button("settings", Icon::Settings, "Mace Settings", false, true, None),
-                    button("alts", Icon::Alts, "Alts", open(Drop::Alts), true, Some(alts)),
-                    button("games", Icon::Games, "Recent games", open(Drop::Games), true, None),
-                    button("servers", Icon::Servers, "Servers", open(Drop::Servers), in_game, None),
-                    button("link", Icon::Link, "Copy join link", false, in_game, None),
-                    button("rejoin", Icon::Refresh, "Rejoin", false, in_game, None),
-                ];
-                // one button for every plugin: their widgets are switched on and off in its list
-                if !d.plugins.is_empty() {
-                    buttons.push(button("plugins", Icon::Named("extension"), "Plugins", self.drop == Drop::Plugins, true, None));
-                }
-                let mut right = bar.max.x - INSET;
-                let mut clicked = Vec::new();
-                for b in &buttons {
-                    let rect = Rect::from_min_max(pos2(right - CONTROL, mid - CONTROL / 2.0), pos2(right, mid + CONTROL / 2.0));
-                    right = rect.min.x - BUTTON_GAP;
-                    if bar_button(ui, c, rect, b).clicked() {
-                        clicked.push(b.salt.clone());
-                    }
-                }
-                right += BUTTON_GAP;
-                for salt in clicked {
-                    match salt.as_str() {
-                        "link" => {
-                            if let Some(server) = &me.server {
-                                actions.push(Action::Copy(server.link.clone()));
-                                self.say("Link copied");
-                            }
-                        }
-                        // a pinned card's button turns it off and on (kept where it is)
-                        "alts" | "games" | "servers" if self.is_pinned(salt.as_str()) => self.toggle_shown(salt.as_str(), actions),
-                        "alts" => self.open_drop(Drop::Alts),
-                        "games" => self.open_drop(Drop::Games),
-                        "plugins" => self.open_drop(Drop::Plugins),
-                        "servers" => {
-                            if let Some(server) = &me.server {
-                                self.open_browser(actions, &server.place);
-                            }
-                        }
-                        "settings" => {
-                            self.run(actions, &["settings"]);
-                            self.say("Opening Mace Settings…");
-                            actions.push(Action::Close);
-                        }
-                        "rejoin" => {
-                            self.run(actions, &["rejoin", &me.id]);
-                            self.say("Rejoining…");
-                            actions.push(Action::Close);
-                        }
-                        plugin => {
-                            let index = plugin.strip_prefix("plugin:").and_then(|i| i.parse::<usize>().ok());
-                            if let Some(p) = index.and_then(|i| d.plugins.get(i)) {
-                                self.open_plugin(&p.plugin, &p.id);
-                            }
-                        }
-                    }
-                }
-
-                // you, then this server, in the space left (with room to breathe before the buttons)
-                let room = right - 24.0 - text_left;
-                let user = if me.username.is_empty() { String::new() } else { format!("@{}", me.username) };
-                let wide = |text: &str, font: FontId| painter.layout_no_wrap(text.into(), font, c.text).size().x;
-                let identity = wide(&me.name, bold(15.0)).max(wide(&user, regular(12.5))).min(160.0);
-                let (server_left, server_room) = if room > identity + 32.0 + 160.0 {
-                    two_lines(&painter, c, text_left, mid, identity, &me.name, &user);
-                    (text_left + identity + 32.0, room - identity - 32.0)
-                } else {
-                    (text_left, room)
-                };
-                match &me.server {
-                    Some(server) => {
-                        let place = [server.location.as_deref().map(plain_location), server.since.map(since)]
-                            .into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                        two_lines(&painter, c, server_left, mid, server_room, server.name.as_deref().unwrap_or("This game"),
-                                  &place);
-                    }
-                    None => two_lines(&painter, c, server_left, mid, server_room,
-                                      if me.running { "Not in a game" } else { "Starting…" },
-                                      ""),
-                }
-            });
+    /// The dock's icons, in their order.
+    fn items(&self, d: &Snapshot) -> Vec<Item> {
+        let me = d.me();
+        let away = me.as_ref().is_none_or(|me| me.server.is_none());
+        let alts = d.state.as_ref().is_some_and(|s| {
+            s.accounts.iter().any(|a| a.running && me.as_ref().is_some_and(|me| me.id != a.id))
+        });
+        let widgets = self.pins.iter().any(|p| !p.hidden && p.id.starts_with("plugin:"));
+        let item = |key, label, icon, page, off, lit| Item { key, label, icon, page, off, lit };
+        vec![
+            item("home", "Home", Icon::Named("home"), Some(Card::Home), false, false),
+            item("servers", "Servers", Icon::Servers, Some(Card::Servers), away, false),
+            item("games", "Recent games", Icon::Games, Some(Card::Games), me.is_none(), false),
+            item("alts", "Alts", Icon::Alts, Some(Card::Alts), me.is_none(), alts),
+            item("plugins", "Plugins", Icon::Named("extension"), Some(Card::Plugins), d.plugins.is_empty(), widgets),
+            item("rejoin", "Rejoin", Icon::Refresh, None, away, false),
+            item("link", "Copy join link", Icon::Link, None, away, false),
+            item("settings", "Mace Settings", Icon::Settings, None, false, false),
+        ]
     }
 
-    /// A drop-down's card: hanging from the bar, or pinned where it was put
-    /// (then moved by its top, and resized by its corner). Its pin is at its top
-    /// right. A plugin menu with no title gets a slim strip on top (a grip and
-    /// the pin) instead of a header.
-    #[allow(clippy::too_many_arguments)]
-    fn card(&mut self, ctx: &egui::Context, c: Colors, d: &Snapshot, card: &Card, room: Rect, fixed: bool, opacity: f32,
-            actions: &mut Vec<Action>) {
+    /// The bar's place when it's `width` wide.
+    fn bar_rect(&self, screen: Rect, width: f32, now: f64) -> Rect {
+        let usual = pos2(screen.center().x, screen.max.y - BAR_BOTTOM - BAR_HEIGHT);
+        let mut at = match self.moved {
+            Some(m) => pos2(screen.min.x + (m.x * screen.width()).clamp(width / 2.0, (screen.width() - width / 2.0).max(width / 2.0)),
+                            screen.min.y + (m.y * screen.height()).clamp(0.0, (screen.height() - BAR_HEIGHT).max(0.0))),
+            None => usual,
+        };
+        if let Some((start, from)) = self.returning {
+            at = from + (at - from) * ease(((now - start) / 0.26) as f32);
+        }
+        Rect::from_min_size(pos2(at.x - width / 2.0, at.y), vec2(width, BAR_HEIGHT))
+    }
+
+    /// The bar. Says where a page on it stands.
+    fn dock(&mut self, ctx: &egui::Context, c: Colors, d: &Snapshot, screen: Rect, progress: f32, actions: &mut Vec<Action>) -> Stand {
+        let now = ctx.input(|i| i.time);
+        if self.returning.is_some_and(|(start, _)| now - start > 0.26) {
+            self.returning = None;
+        }
+        let items = self.items(d);
+        let me = d.me();
+        let id = egui::Id::unique("mace-dock");
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, id));
+        let on_bar = self.page.clone().filter(|p| !self.is_pinned(&p.id()));
+
+        // every icon's room: as it ends up (only the open page's is wide), and as it is on the way there
+        let mut ends = Vec::new();
+        let mut widths = Vec::new();
+        for item in &items {
+            let wide = item.page.is_some() && item.page == on_bar;
+            let to = if item.off {
+                0.0
+            } else if wide {
+                (ITEM + painter.layout_no_wrap(item.label.into(), bold(14.0), c.text).size().x + 12.0).round()
+            } else {
+                ITEM
+            };
+            ends.push(to);
+            widths.push(tween(ctx, id.with(("width", item.key)), to, SLIDE));
+        }
+        let total = |w: &[f32]| w.iter().sum::<f32>() + 2.0 * MARGIN;
+        let end = self.bar_rect(screen, total(&ends), now);
+        *BAR_AT.lock().unwrap() = Some(end.center());
+        let mut stand = Stand { bar: end, icon: end.center().x };
+        let mut x = end.min.x + MARGIN;
+        for (item, w) in items.iter().zip(&ends) {
+            if item.page.is_some() && item.page == on_bar {
+                stand.icon = x + w / 2.0;
+            }
+            x += w;
+        }
+
+        // sliding in and out past the nearer of the top and the bottom
+        let rest = self.bar_rect(screen, total(&widths), now);
+        let upper = rest.center().y < screen.center().y;
+        let away = if upper { screen.min.y - BAR_HEIGHT - 12.0 } else { screen.max.y + 12.0 };
+        let bar = rest.translate(vec2(0.0, (away - rest.min.y) * (1.0 - progress)));
+
+        egui::Area::new(id).order(egui::Order::Foreground).fade_in(false).constrain(false).fixed_pos(bar.min).show(ctx, |ui| {
+            let painter = ui.painter().clone();
+            painter.add(shadow().as_shape(bar, CornerRadius::same(RADIUS)));
+            painter.rect_filled(bar, CornerRadius::same(RADIUS), c.background);
+            // the whole bar can be dragged, and a click on its empty parts isn't one on the game
+            let held = ui.allocate_rect(bar, Sense::click_and_drag());
+            let pointer = ctx.pointer_latest_pos().filter(|_| ui.rect_contains_pointer(bar));
+            // the white bar, with some room round it
+            let grip = Rect::from_min_max(pos2(bar.center().x - 36.0, bar.min.y), pos2(bar.center().x + 36.0, bar.min.y + 16.0));
+
+            let mut clicked = None;
+            let mut x = bar.min.x + MARGIN;
+            for (item, w) in items.iter().zip(&widths) {
+                let rect = Rect::from_min_size(pos2(x, bar.min.y), vec2(*w, BAR_HEIGHT));
+                x += w;
+                if *w < 1.0 {
+                    continue;
+                }
+                #[cfg(test)]
+                self.spots.insert(item.key.into(), rect);
+                let response = ui.interact(rect, id.with(item.key), Sense::click());
+                let on = item.page.as_ref().is_some_and(|p| self.page.as_ref() == Some(p) || self.is_shown(&p.id()));
+                let bright = on || response.hovered();
+                let inside = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+                let middle = pos2(rect.min.x + ITEM / 2.0, rect.center().y);
+                match me.as_ref().filter(|_| item.key == "home") {
+                    Some(me) => {
+                        // your picture, for the page about you
+                        let picture = Rect::from_center_size(middle, vec2(28.0, 28.0));
+                        let ink = if bright { 1.0 } else { 0.8 };
+                        match me.user.as_deref().and_then(|u| self.texture(ctx, u, &d.avatars)) {
+                            Some(texture) => {
+                                let clip = ui.clip_rect();
+                                ui.set_clip_rect(rect.intersect(clip));
+                                egui::Image::new((texture, picture.size())).corner_radius(CornerRadius::same(INNER_RADIUS))
+                                    .tint(Color32::WHITE.gamma_multiply(ink)).paint_at(ui, picture);
+                                ui.set_clip_rect(clip);
+                            }
+                            None => {
+                                inside.rect_filled(picture, CornerRadius::same(INNER_RADIUS), c.hover);
+                                let initial = me.name.chars().next().unwrap_or('?').to_uppercase().to_string();
+                                inside.text(middle, Align2::CENTER_CENTER, initial, bold(13.0), c.text.gamma_multiply(ink));
+                            }
+                        }
+                    }
+                    None => paint_icon(&inside, Rect::from_center_size(middle, vec2(22.0, 22.0)), item.icon,
+                                       if bright { c.text } else { c.subtext }),
+                }
+                let named = ((w - ITEM) / 24.0).clamp(0.0, 1.0);
+                if named > 0.0 {
+                    inside.text(pos2(middle.x + 20.0, middle.y), Align2::LEFT_CENTER, item.label, bold(14.0), c.text.gamma_multiply(named));
+                }
+                if item.lit && !on {
+                    painter.circle_filled(pos2(middle.x, bar.max.y - 9.0), 2.0, c.text);
+                }
+                let on_grip = pointer.is_some_and(|p| grip.contains(p));
+                if response.clicked() && !on_grip {
+                    clicked = Some((item.key, item.page.clone()));
+                }
+                if self.held.is_none() {
+                    tip(response, if on_grip { "Fold away" } else { item.label });
+                }
+            }
+
+            // the white bar: it bends the way the bar would go
+            let over_grip = pointer.is_some_and(|p| grip.contains(p));
+            let (width, bend, ink) = if self.held.is_some() {
+                (64.0, 0.0, 1.0)
+            } else if over_grip {
+                (34.0, if upper { -5.0 } else { 5.0 }, 1.0)
+            } else if pointer.is_some() {
+                (48.0, 0.0, 0.7)
+            } else {
+                (36.0, 0.0, 0.38)
+            };
+            let shape = |name: &str, to: f32| tween(ctx, id.with(name), to, 0.2);
+            handle(&painter, pos2(bar.center().x, bar.min.y + 7.0), shape("grip-width", width), shape("grip-bend", bend),
+                   c.background.lerp_to_gamma(Color32::WHITE, shape("grip-ink", ink)));
+
+            self.drag_dock(ctx, screen, rest, &held, actions);
+            let released = ctx.input(|i| i.pointer.primary_clicked());
+            if released && over_grip && self.held.is_none() {
+                self.click_handle(now, rest, actions);
+            }
+            if let Some((key, page)) = clicked {
+                self.click_item(key, page, me.as_ref(), actions);
+            }
+        });
+        // one click on the white bar of a moved bar folds it, once it's clear there's no second
+        if self.handle_clicked.is_some_and(|at| now - at > DOUBLE_CLICK) {
+            self.handle_clicked = None;
+            actions.push(Action::Close);
+        }
+        stand
+    }
+
+    fn drag_dock(&mut self, ctx: &egui::Context, screen: Rect, rest: Rect, held: &Response, actions: &mut Vec<Action>) {
+        if held.drag_started()
+            && let Some(from) = ctx.input(|i| i.pointer.press_origin())
+        {
+            self.held = Some((from - pos2(rest.center().x, rest.min.y), self.moved));
+            self.returning = None;
+            self.handle_clicked = None;
+            self.dragging = true;
+        }
+        let Some((grab, before)) = self.held else { return };
+        if let Some(pointer) = ctx.pointer_latest_pos().filter(|_| held.dragged()) {
+            let to = pointer - grab;
+            let usual = pos2(screen.center().x, screen.max.y - BAR_BOTTOM - BAR_HEIGHT);
+            self.moved = ((to - usual).length() > SNAP)
+                .then(|| vec2((to.x - screen.min.x) / screen.width(), (to.y - screen.min.y) / screen.height()));
+        }
+        if !held.dragged() {
+            self.held = None;
+            self.dragging = false;
+            if ctx.input(|i| i.pointer.velocity().y) > FLICK {
+                self.moved = before;
+                actions.push(Action::Close);
+            } else {
+                self.save_bar(actions);
+            }
+        }
+    }
+
+    fn click_handle(&mut self, now: f64, rest: Rect, actions: &mut Vec<Action>) {
+        if self.moved.is_none() {
+            actions.push(Action::Close);
+        } else if self.handle_clicked.take().is_some() {
+            self.returning = Some((now, pos2(rest.center().x, rest.min.y)));
+            self.moved = None;
+            self.save_bar(actions);
+        } else {
+            self.handle_clicked = Some(now);
+        }
+    }
+
+    fn click_item(&mut self, key: &str, page: Option<Card>, me: Option<&Account>, actions: &mut Vec<Action>) {
+        let server = me.and_then(|me| me.server.as_ref());
+        match (key, page) {
+            (_, Some(Card::Servers)) => {
+                self.open_page(Card::Servers, actions);
+                if let Some(server) = server.filter(|_| self.page == Some(Card::Servers) || self.is_shown("servers")) {
+                    self.browse(actions, &server.place);
+                }
+            }
+            (_, Some(page)) => self.open_page(page, actions),
+            ("link", _) => {
+                if let Some(server) = server {
+                    actions.push(Action::Copy(server.link.clone()));
+                    self.say("Link copied");
+                }
+            }
+            ("rejoin", _) => {
+                if let Some(me) = me {
+                    self.run(actions, &["rejoin", &me.id]);
+                    self.say("Rejoining…");
+                    self.close(actions);
+                }
+            }
+            _ => {
+                self.run(actions, &["settings"]);
+                self.say("Opening Mace Settings…");
+                actions.push(Action::Close);
+            }
+        }
+    }
+
+    /// A page's title and the line under it.
+    fn head(card: &Card, d: &Snapshot) -> (String, String) {
+        match card {
+            Card::Home => match d.me() {
+                Some(me) => (me.name.clone(), if me.username.is_empty() { String::new() } else { format!("@{}", me.username) }),
+                None => ("Mace".into(), if d.connected { "Loading…" } else { "Connecting to Mace…" }.into()),
+            },
+            Card::Servers => ("Servers".into(), d.me().and_then(|me| me.server).and_then(|s| s.name).unwrap_or_default()),
+            Card::Alts => ("Alts".into(), String::new()),
+            Card::Games => ("Recent games".into(), String::new()),
+            Card::Plugins => ("Plugins".into(), String::new()),
+            Card::Plugin(plugin, button) => match d.menus.get(&(plugin.clone(), button.clone())) {
+                Some((menu, _)) => (menu.title.clone(), menu.subtitle.clone().unwrap_or_default()),
+                None => (d.plugins.iter().find(|p| p.plugin == *plugin && p.id == *button).map_or(String::new(), |p| p.tip.clone()),
+                         "Loading…".into()),
+            },
+        }
+    }
+
+    /// A page: on the bar, or pinned where it was put (then moved by its top,
+    /// and resized by its corner). Dragged by its top it comes off the bar and
+    /// stays where it's let go. Its pin is at its top right. A plugin menu with
+    /// no title gets a slim strip on top (a grip and the pin) instead of a header.
+    fn card(&mut self, ctx: &egui::Context, c: Colors, d: &Snapshot, card: &Card, place: Place, actions: &mut Vec<Action>) {
         let id = card.id();
         let pinned = self.is_pinned(&id);
         let strip = match card {
             Card::Plugin(p, b) => d.menus.get(&(p.clone(), b.clone())).is_some_and(|(menu, _)| menu.title.is_empty()),
             _ => false,
         };
+        let (title_text, subtitle) = Self::head(card, d);
         // a slim card has thin margins and no header at all: its grip and pin show over it when pointed at
-        let (margin, top, bottom) = if strip { (10.0, 10.0, 8.0) } else { (20.0, 20.0, 20.0) };
-        let shown = egui::Area::new(egui::Id::unique(("mace-card", &id))).order(egui::Order::Foreground).fade_in(false).constrain(false)
-            .fixed_pos(room.min)
+        let head = if strip { 0.0 } else if subtitle.is_empty() { 56.0 } else { 64.0 };
+        let (margin, top, bottom) = if strip { (10.0, 10.0, 8.0) } else { (12.0, head + 12.0, 12.0) };
+        let (Place::Over(room) | Place::Under(room) | Place::Fixed(room)) = place;
+        let fixed = matches!(place, Place::Fixed(_));
+        let key = egui::Id::unique(("mace-card", &id));
+        // on the bar it grows from there: as tall as its contents were a frame ago, easing to a new height
+        let known = self.heights.get(&id).copied();
+        let tall = match (pinned, known) {
+            (true, _) => None,
+            (_, Some(h)) => Some(tween(ctx, key.with("height"), h, SLIDE).round()),
+            _ => {
+                ctx.data_mut(|data| data.remove::<(f32, f32, f64)>(key.with("height")));
+                None
+            }
+        };
+        let corner = match (place, tall) {
+            (Place::Over(room), Some(h)) => pos2(room.min.x, room.max.y - h),
+            _ => room.min,
+        };
+        let radius = CornerRadius::same(if strip { 16 } else { RADIUS });
+        let shown = egui::Area::new(key).order(egui::Order::Foreground).fade_in(false).constrain(false)
+            .fixed_pos(corner)
             .show(ctx, |ui| {
-                ui.set_opacity(opacity);
+                if known.is_none() && !pinned {
+                    // its height isn't known before it's laid out once
+                    ui.set_opacity(0.0);
+                }
+                let back = ui.painter().add(egui::Shape::Noop);
                 let inner = egui::Margin { left: margin as i8, right: margin as i8, top: top as i8, bottom: bottom as i8 };
-                let frame = egui::Frame::new().fill(c.background).corner_radius(CornerRadius::same(if strip { 16 } else { 20 }))
-                    .inner_margin(inner).shadow(shadow())
+                let frame = egui::Frame::new().inner_margin(inner)
                     .show(ui, |ui| {
                         let (width, height) = (room.width() - 2.0 * margin, room.height() - top - bottom);
                         ui.set_width(width);
@@ -1052,7 +1288,12 @@ impl Ui {
                         if fixed {
                             ui.set_min_height(height);
                         }
+                        if let Some(h) = tall {
+                            let clip = Rect::from_min_size(corner, vec2(room.width(), h - bottom / 2.0));
+                            ui.set_clip_rect(clip.intersect(ui.clip_rect()));
+                        }
                         match card {
+                            Card::Home => self.home(ui, c, d),
                             Card::Servers => self.servers(ui, c, d, actions),
                             Card::Alts => self.alts(ui, c, d, actions),
                             Card::Games => self.games(ui, c, d, actions),
@@ -1064,30 +1305,54 @@ impl Ui {
                             }
                         }
                     });
-                let rect = frame.response.rect;
+                let natural = frame.response.rect;
+                self.heights.insert(id.clone(), natural.height().round());
+                let rect = Rect::from_min_size(natural.min, vec2(natural.width(), tall.unwrap_or(natural.height())));
+                #[cfg(test)]
+                self.spots.insert(format!("page:{id}"), rect);
+                let mut shapes: Vec<egui::Shape> = vec![shadow().as_shape(rect, radius).into(),
+                                                        egui::epaint::RectShape::filled(rect, radius, c.background).into()];
+                let top_part = Rect::from_min_size(rect.min, vec2(rect.width(), head));
+                if !strip {
+                    let round = CornerRadius { nw: RADIUS, ne: RADIUS, sw: 0, se: 0 };
+                    shapes.push(egui::epaint::RectShape::filled(top_part, round, c.head).into());
+                }
+                ui.painter().set(back, egui::Shape::Vec(shapes));
+                if !strip {
+                    let buttons = if *card == Card::Servers { 2.0 } else { 1.0 };
+                    let width = rect.width() - 18.0 - 14.0 - 34.0 * buttons;
+                    let name = line(ui.painter(), &title_text, bold(17.0), c.text, width);
+                    let mid = if subtitle.is_empty() { head / 2.0 + 2.0 } else { 26.0 };
+                    ui.painter().galley(pos2(rect.min.x + 18.0, rect.min.y + mid - name.size().y / 2.0), name, c.text);
+                    if !subtitle.is_empty() {
+                        let below = line(ui.painter(), &subtitle, regular(13.0), c.subtext, width);
+                        ui.painter().galley(pos2(rect.min.x + 18.0, rect.min.y + 46.0 - below.size().y / 2.0), below, c.subtext);
+                    }
+                    // clicks on the page's empty parts aren't clicks on the game
+                    let grab = Rect::from_min_size(rect.min, vec2(rect.width() - 14.0 - 34.0 * buttons, head));
+                    let drag = ui.interact(grab, ui.scope_id().with("drag"), Sense::click_and_drag());
+                    let over = drag.hovered();
+                    let shape = |name: &str, to: f32| tween(ctx, key.with(name), to, 0.2);
+                    let (w, ink) = if drag.dragged() { (64.0, 1.0) } else if over { (52.0, 0.88) } else { (36.0, 0.38) };
+                    handle(ui.painter(), pos2(rect.center().x, rect.min.y + 8.0), shape("grip-width", w), 0.0,
+                           c.head.lerp_to_gamma(Color32::WHITE, shape("grip-ink", ink)));
+                    if !pinned && drag.drag_started() {
+                        // it comes off the bar, under the pointer
+                        self.set_pin(&id, Some(rect.min), actions);
+                        self.page = None;
+                    }
+                    self.move_pin(&id, &drag, actions);
+                }
                 // a slim card's grip and pin, while it's pointed at (or being moved)
                 let near = ui.rect_contains_pointer(rect) || self.dragging;
                 if pinned {
                     // clicks here are the card's, even with the panel closed
                     self.hits.push(rect);
-                    // moved by its top
-                    let handle = if strip {
-                        Rect::from_center_size(pos2(rect.center().x, rect.min.y + 8.0), vec2(80.0, 16.0))
-                    } else {
-                        Rect::from_min_size(rect.min, vec2(rect.width() - 52.0, 52.0))
-                    };
-                    let drag = ui.interact(handle, ui.scope_id().with("drag"), Sense::drag());
-                    if drag.dragged() {
-                        self.dragging = true;
-                        let delta = drag.drag_delta();
-                        if let Some(pin) = self.pins.iter_mut().find(|p| p.id == id) {
-                            pin.x += delta.x;
-                            pin.y += delta.y;
-                        }
-                    }
-                    if drag.drag_stopped() {
-                        self.dragging = false;
-                        actions.push(Action::Send(ToMace::Pins { pins: self.pins.clone() }));
+                    // a slim one is moved by its grip
+                    if strip {
+                        let handle = Rect::from_center_size(pos2(rect.center().x, rect.min.y + 8.0), vec2(80.0, 16.0));
+                        let drag = ui.interact(handle, ui.scope_id().with("drag"), Sense::drag());
+                        self.move_pin(&id, &drag, actions);
                     }
                     // resized by its corner
                     let corner = Rect::from_min_size(rect.max - vec2(18.0, 18.0), vec2(18.0, 18.0));
@@ -1120,6 +1385,12 @@ impl Ui {
                         ui.painter().circle_filled(grip + vec2(dx, dy), 1.2, c.subtext.gamma_multiply(0.8));
                     }
                 }
+                if *card == Card::Servers {
+                    let at = Rect::from_min_size(pos2(rect.max.x - 10.0 - 66.0, rect.min.y + head / 2.0 - 16.0), vec2(32.0, 32.0));
+                    if icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(at)), c, Icon::Refresh, "Refresh", None).clicked() {
+                        self.ask_page(actions, None);
+                    }
+                }
                 if strip && !near {
                     return rect;
                 }
@@ -1127,15 +1398,15 @@ impl Ui {
                 let at = if strip {
                     Rect::from_min_size(rect.min + vec2(4.0, 4.0), vec2(24.0, 24.0))
                 } else {
-                    Rect::from_min_size(pos2(rect.max.x - 14.0 - 32.0, rect.min.y + 14.0), vec2(32.0, 32.0))
+                    Rect::from_min_size(pos2(rect.max.x - 10.0 - 32.0, rect.min.y + head / 2.0 - 16.0), vec2(32.0, 32.0))
                 };
                 if strip {
                     ui.painter().circle_filled(at.center(), 12.0, Color32::from_black_alpha(150));
                 }
                 let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(at));
-                // pinned: it closes (kept where it is; the bar brings it back); a drop-down: it's pinned
+                // pinned: it closes (kept where it is; the bar brings it back); on the bar: it's pinned
                 let (icon, tip) = if pinned { (Icon::Close, "Close") } else { (Icon::Named("push_pin"), "Keep on screen") };
-                let tint = Some(if pinned { c.text } else { c.subtext });
+                let tint = strip.then_some(if pinned { c.text } else { c.subtext });
                 let clicked = if strip {
                     small_icon_button(&mut corner, c, icon, tip, tint).clicked()
                 } else {
@@ -1145,10 +1416,9 @@ impl Ui {
                     if pinned {
                         self.toggle_shown(&id, actions);
                     } else {
-
-                        // it stays where it is; the drop-down it was is closed
+                        // it stays where it is, off the bar
                         self.set_pin(&id, Some(rect.min), actions);
-                        self.drop = Drop::None;
+                        self.page = None;
                     }
                 }
                 rect
@@ -1163,7 +1433,6 @@ impl Ui {
         let below = egui::Area::new(egui::Id::unique(("mace-card-below", &id))).order(egui::Order::Foreground).fade_in(false)
             .constrain(false).fixed_pos(pos2(rect.min.x, rect.max.y + 6.0))
             .show(ctx, |ui| {
-                ui.set_opacity(opacity);
                 egui::Frame::new().fill(c.background).corner_radius(CornerRadius::same(16)).inner_margin(12.0).shadow(shadow())
                     .show(ui, |ui| {
                         ui.set_width(rect.width() - 24.0);
@@ -1179,20 +1448,36 @@ impl Ui {
         }
     }
 
+    /// A pinned page follows its handle.
+    fn move_pin(&mut self, id: &str, drag: &Response, actions: &mut Vec<Action>) {
+        if drag.dragged() {
+            self.dragging = true;
+            let delta = drag.drag_delta();
+            if let Some(pin) = self.pins.iter_mut().find(|p| p.id == id) {
+                pin.x += delta.x;
+                pin.y += delta.y;
+            }
+        }
+        if drag.drag_stopped() {
+            self.dragging = false;
+            actions.push(Action::Send(ToMace::Pins { pins: self.pins.clone() }));
+        }
+    }
+
     /// Whether a pinned card is on screen (not turned off from the bar).
     fn is_shown(&self, id: &str) -> bool {
         self.pins.iter().any(|p| p.id == id && !p.hidden)
     }
 
     /// Turn a widget (a pinned card) off or on from the bar, kept where it
-    /// was; one never pinned shows at the right, under the bar.
+    /// was; one never pinned shows at the top right.
     fn toggle_shown(&mut self, id: &str, actions: &mut Vec<Action>) {
         match self.pins.iter_mut().find(|p| p.id == id) {
             Some(pin) => pin.hidden = !pin.hidden,
             None => {
                 let screen = self.screen.unwrap_or(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0)));
                 let w = Card::from_id(id).map_or(440.0, |c| c.width());
-                let at = pos2(screen.max.x - w - 24.0, screen.min.y + BAR_TOP + BAR_HEIGHT + 12.0);
+                let at = pos2(screen.max.x - w - 24.0, screen.min.y + 24.0);
                 self.pins.push(Pin { id: id.into(), x: at.x, y: at.y, w: 0.0, h: 0.0, hidden: false });
             }
         }
@@ -1201,22 +1486,15 @@ impl Ui {
 
     /// The plugins' list: each plugin's widget, and whether it's on screen.
     fn plugins_list(&mut self, ui: &mut EUi, c: Colors, d: &Snapshot, actions: &mut Vec<Action>) {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.scope(|ui| {
-            ui.set_max_width(ui.available_width() - 40.0);
-            title(ui, c, "Plugins", 16.0);
-        });
-        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.y = 4.0;
         for p in d.plugins.clone() {
             let id = Card::Plugin(p.plugin.clone(), p.id.clone()).id();
             let on = self.is_shown(&id);
             let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
-            if response.hovered() {
-                ui.painter().rect_filled(rect, CornerRadius::same(12), c.hover);
-            }
+            row_back(ui, c, rect, response.hovered());
             let icon = self.plugin_icon(ui.ctx(), &p.icon, &d.avatars);
             let picture = Rect::from_center_size(pos2(rect.min.x + 12.0 + 16.0, rect.center().y), vec2(32.0, 32.0));
-            ui.painter().circle_filled(picture.center(), 16.0, c.surface);
+            ui.painter().circle_filled(picture.center(), 16.0, c.hover.lerp_to_gamma(c.text, 0.08));
             paint_icon(ui.painter(), picture.shrink(7.0), icon, c.text);
             let line = if p.idle { "Nothing to show now" } else { "" };
             let x = picture.max.x + 12.0;
@@ -1253,13 +1531,13 @@ impl Ui {
         let addable: Vec<&Account> = others.iter().copied()
             .filter(|a| !a.running || (here.is_some() && a.server.as_ref().map(|s| &s.job) != here.as_ref()))
             .collect();
-        title(ui, c, "Alts", 16.0);
         if others.is_empty() {
             small(ui, c, "No other accounts");
             return;
         }
         let height = (ui.max_rect().bottom() - ui.cursor().top()).max(120.0);
         egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(height).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
             if !running.is_empty() {
                 heading(ui, c, "Running");
                 for alt in &running {
@@ -1274,7 +1552,7 @@ impl Ui {
                 {
                     self.run(actions, &["gather", &me.id]);
                     self.say("Bringing everyone…");
-                    self.drop = Drop::None;
+                    self.page = None;
                 }
                 for alt in &addable {
                     let line = status(alt, here.as_deref());
@@ -1286,22 +1564,50 @@ impl Ui {
                             self.run(actions, &["start", &alt.id]);
                             self.say(format!("Starting {}…", alt.name));
                         }
-                        self.drop = Drop::None;
+                        self.page = None;
                     }
                 }
             }
         });
     }
 
+    /// You, and the server you're in.
+    fn home(&mut self, ui: &mut EUi, c: Colors, d: &Snapshot) {
+        let Some(me) = d.me() else {
+            small(ui, c, if d.connected { "Loading…" } else { "Connecting to Mace…" });
+            return;
+        };
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+        row_back(ui, c, rect, false);
+        let Some(server) = &me.server else {
+            two_lines_at(ui.painter(), c, rect.min.x + 14.0, rect.center().y, rect.width() - 28.0,
+                         if me.running { "Not in a game" } else { "Starting…" }, "", 14.0);
+            return;
+        };
+        let icon = Rect::from_center_size(pos2(rect.min.x + 12.0 + 18.0, rect.center().y), vec2(36.0, 36.0));
+        match server.universe.as_ref().and_then(|u| self.texture(ui.ctx(), &format!("game:{u}"), &d.avatars)) {
+            Some(id) => egui::Image::new((id, icon.size())).corner_radius(CornerRadius::same(8)).paint_at(ui, icon),
+            None => {
+                ui.painter().rect_filled(icon, CornerRadius::same(8), c.hover.lerp_to_gamma(c.text, 0.08));
+                paint_icon(ui.painter(), icon.shrink(8.0), Icon::Game, c.subtext);
+            }
+        }
+        let facts = [server.location.as_deref().map(plain_location), server.since.map(since),
+                     server.ping.map(|ping| format!("{ping} ms"))]
+            .into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        let x = icon.max.x + 12.0;
+        two_lines_at(ui.painter(), c, x, rect.center().y, rect.max.x - 12.0 - x, server.name.as_deref().unwrap_or("This game"), &facts, 14.0);
+    }
+
     fn games(&mut self, ui: &mut EUi, c: Colors, d: &Snapshot, actions: &mut Vec<Action>) {
         let (Some(state), Some(me)) = (&d.state, d.me()) else { return };
-        title(ui, c, "Recent games", 16.0);
         if state.games.is_empty() {
             small(ui, c, "Games you play show up here");
             return;
         }
         let height = (ui.max_rect().bottom() - ui.cursor().top()).max(120.0);
         egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(height).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
             for game in &state.games {
                 let who = state.accounts.iter().find(|a| a.id == game.account).map_or("", |a| a.name.as_str());
                 let line = [who.to_string(), ago(game.when, state.now)].into_iter().filter(|s| !s.is_empty())
@@ -1310,7 +1616,7 @@ impl Ui {
                     let link = format!("roblox://experiences/start?placeId={}", game.place);
                     self.run(actions, &["start", &me.id, &link]);
                     self.say(format!("Joining {}…", game.name));
-                    actions.push(Action::Close);
+                    self.close(actions);
                 }
             }
         });
@@ -1318,20 +1624,18 @@ impl Ui {
 
     fn game_row(&mut self, ui: &mut EUi, c: Colors, game: &Game, line: &str, avatars: &HashMap<String, Avatar>) -> Response {
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
-        if response.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::same(12), c.hover);
-        }
+        row_back(ui, c, rect, response.hovered());
         let icon = Rect::from_center_size(pos2(rect.min.x + 12.0 + 18.0, rect.center().y), vec2(36.0, 36.0));
         match self.texture(ui.ctx(), &format!("game:{}", game.universe), avatars) {
             Some(id) => egui::Image::new((id, icon.size())).corner_radius(CornerRadius::same(8)).paint_at(ui, icon),
             None => {
-                ui.painter().rect_filled(icon, CornerRadius::same(8), c.surface);
+                ui.painter().rect_filled(icon, CornerRadius::same(8), c.hover.lerp_to_gamma(c.text, 0.08));
                 paint_icon(ui.painter(), icon.shrink(8.0), Icon::Game, c.subtext);
             }
         }
         let x = icon.max.x + 12.0;
         two_lines_at(ui.painter(), c, x, rect.center().y, rect.max.x - 12.0 - x, &game.name, line, 14.0);
-        response.on_hover_text(format!("Play {}", game.name))
+        tip(response, &format!("Play {}", game.name))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1339,6 +1643,7 @@ impl Ui {
                avatars: &HashMap<String, Avatar>, actions: &mut Vec<Action>) {
         // the avatar and text are drawn; only the buttons are widgets
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+        row_back(ui, c, rect, false);
         let avatar = Rect::from_center_size(pos2(rect.min.x + 12.0 + 18.0, rect.center().y), vec2(36.0, 36.0));
         self.paint_avatar(ui, c, a, avatar, avatars);
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 12.0)))
@@ -1370,14 +1675,12 @@ impl Ui {
                 avatars: &HashMap<String, Avatar>) -> Response {
         // one target, the whole row: everything in it is drawn, so no part of it takes the pointer
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
-        if response.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::same(12), c.hover);
-        }
+        row_back(ui, c, rect, response.hovered());
         let avatar = Rect::from_center_size(pos2(rect.min.x + 12.0 + 18.0, rect.center().y), vec2(36.0, 36.0));
         match a {
             Some(a) => self.paint_avatar(ui, c, a, avatar, avatars),
             None => {
-                ui.painter().circle_filled(avatar.center(), 18.0, c.surface);
+                ui.painter().circle_filled(avatar.center(), 18.0, c.hover.lerp_to_gamma(c.text, 0.08));
                 paint_icon(ui.painter(), avatar.shrink(8.0), Icon::Alts, c.text);
             }
         }
@@ -1388,11 +1691,8 @@ impl Ui {
 
     // -- the server browser
 
-    fn open_browser(&mut self, actions: &mut Vec<Action>, place: &str) {
-        self.open_drop(Drop::Servers);
-        if self.drop != Drop::Servers {
-            return;
-        }
+    /// Load this game's servers.
+    fn browse(&mut self, actions: &mut Vec<Action>, place: &str) {
         if self.browser.place != place {
             self.browser = Browser { place: place.into(), ..Default::default() };
         }
@@ -1452,36 +1752,19 @@ impl Ui {
         let target = format!("{} {}", self.browser.place, server.id);
         self.run(actions, &["start", me, &target]);
         self.say("Joining server…");
-        actions.push(Action::Close);
+        self.close(actions);
     }
 
     fn servers(&mut self, ui: &mut EUi, c: Colors, d: &Snapshot, actions: &mut Vec<Action>) {
         let Some(me) = d.me() else { return };
         let Some(game) = me.server.clone() else {
-            if self.drop == Drop::Servers {
-                self.drop = Drop::None;
+            if self.page == Some(Card::Servers) {
+                self.page = None;
             }
             return;
         };
         let here = game.job.clone();
         self.give_up_on_lost_page();
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.set_width(ui.available_width() - 40.0);
-                title(ui, c, "Servers", 16.0);
-                small(ui, c, game.name.as_deref().unwrap_or("This game"));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // the card's pin is at the far end
-                ui.add_space(36.0);
-                if icon_button(ui, c, Icon::Refresh, "Refresh", None).clicked() {
-                    self.ask_page(actions, None);
-                }
-            });
-        });
-        ui.add_space(4.0);
-
         // quick picks, from what's loaded; then the order
         let others: Vec<PublicServer> = self.browser.list.iter().filter(|s| s.id != here).cloned().collect();
         let emptiest = others.iter().filter(|s| s.playing > 0).min_by_key(|s| s.playing).cloned();
@@ -1552,15 +1835,14 @@ impl Ui {
 
     // -- toasts
 
-    /// At the top of the game while the bar is closed (sliding down), above the
-    /// bottom edge while it's open; newest first, three at most.
-    fn draw_toasts(&mut self, ctx: &egui::Context, c: Colors, screen: Rect, open: bool) {
+    /// At the top of the game, sliding down; newest first, three at most.
+    fn draw_toasts(&mut self, ctx: &egui::Context, c: Colors, screen: Rect) {
         self.toasts.retain(|t| t.at.elapsed().as_secs_f32() < TOAST_SECONDS);
         if self.toasts.is_empty() {
             return;
         }
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("mace-toasts")));
-        let mut edge = if open { screen.max.y - 24.0 } else { screen.min.y + BAR_TOP };
+        let mut edge = screen.min.y + TOAST_TOP;
         for t in self.toasts.iter().rev().take(3) {
             let age = t.at.elapsed().as_secs_f32();
             let fade = ((TOAST_SECONDS - age) / 0.4).clamp(0.0, 1.0) * ease(age / 0.25).min(1.0);
@@ -1572,16 +1854,12 @@ impl Ui {
             let inner = vec2(head.size().x.max(body.as_ref().map_or(0.0, |b| b.size().x)),
                              head.size().y + body.as_ref().map_or(0.0, |b| b.size().y + 2.0));
             let size = inner + vec2(40.0, 28.0);
-            let top = if open {
-                edge - size.y + (1.0 - appear) * 12.0
-            } else {
-                edge - (1.0 - appear) * (size.y + BAR_TOP + 8.0)
-            };
+            let top = edge - (1.0 - appear) * (size.y + TOAST_TOP + 8.0);
             let rect = Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, top), size);
             let mut lift = shadow();
             lift.color = lift.color.gamma_multiply(fade);
-            painter.add(lift.as_shape(rect, CornerRadius::same(18)));
-            painter.rect_filled(rect, CornerRadius::same(18), c.background.gamma_multiply(fade));
+            painter.add(lift.as_shape(rect, CornerRadius::same(RADIUS)));
+            painter.rect_filled(rect, CornerRadius::same(RADIUS), c.background.gamma_multiply(fade));
             let mut at = rect.min + vec2(20.0, 14.0);
             let head_height = head.size().y;
             painter.galley(at, head, c.text);
@@ -1589,7 +1867,7 @@ impl Ui {
             if let Some(body) = body {
                 painter.galley(at, body, c.subtext);
             }
-            edge = if open { rect.min.y - 8.0 } else { rect.max.y + 8.0 };
+            edge = rect.max.y + 8.0;
         }
     }
 }
@@ -1597,14 +1875,14 @@ impl Ui {
 fn server_row(ui: &mut EUi, c: Colors, s: &PublicServer, here: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
     if here {
-        ui.painter().rect_filled(rect, CornerRadius::same(12), c.surface);
-    } else if response.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(12), c.hover);
+        ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), c.hover.lerp_to_gamma(c.text, 0.08));
+    } else {
+        row_back(ui, c, rect, response.hovered());
     }
     let inner = rect.shrink2(vec2(14.0, 11.0));
     // fullness: a bar and the count
     let bar = Rect::from_min_size(inner.min + vec2(0.0, 4.0), vec2(72.0, 6.0));
-    ui.painter().rect_filled(bar, CornerRadius::same(3), c.hover.lerp_to_gamma(c.text, 0.06));
+    ui.painter().rect_filled(bar, CornerRadius::same(3), c.hover.lerp_to_gamma(c.text, 0.12));
     let filled = if s.max > 0 { (s.playing as f32 / s.max as f32).clamp(0.0, 1.0) } else { 0.0 };
     ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * filled, bar.height())), CornerRadius::same(3), c.accent);
     ui.painter().text(pos2(bar.min.x, inner.max.y), Align2::LEFT_BOTTOM, format!("{}/{}", s.playing, s.max), regular(12.5), c.subtext);
@@ -1704,35 +1982,147 @@ mod clicks {
         ui.opened();
         frame(&ctx, &mut ui, 1.0, vec![], false, vec![]);
         frame(&ctx, &mut ui, 1.0, vec![], false, vec![]);
-        // the bar's empty middle
-        let after = clicked(&ctx, &mut ui, pos2(640.0, BAR_TOP + BAR_HEIGHT / 2.0));
+        // the bar's end, where there's no icon
+        let end = pos2(ui.spots["home"].min.x - 3.0, 800.0 - BAR_BOTTOM - BAR_HEIGHT / 2.0);
+        let after = clicked(&ctx, &mut ui, end);
         assert!(!after.iter().any(|a| matches!(a, Action::Close)), "the bar isn't the game");
         let after = clicked(&ctx, &mut ui, pos2(300.0, 500.0));
         assert!(after.iter().any(|a| matches!(a, Action::Close)));
     }
 
     #[test]
-    fn escape_closes_a_drop_down_first() {
+    fn escape_closes_a_page_first() {
         let ctx = egui::Context::default();
         setup(&ctx);
         let mut ui = Ui::default();
-        ui.drop = Drop::Alts;
+        ui.page = Some(Card::Alts);
         assert!(frame(&ctx, &mut ui, 1.0, vec![], true, vec![]).is_empty());
-        assert!(ui.drop == Drop::None);
+        assert!(ui.page.is_none());
         assert!(frame(&ctx, &mut ui, 1.0, vec![], true, vec![]).iter().any(|a| matches!(a, Action::Close)));
+    }
+
+    /// Frames one sixtieth of a second apart, `n` of them after the events.
+    fn run_at(ctx: &egui::Context, ui: &mut Ui, clock: &mut f64, events: Vec<egui::Event>, n: usize) -> Vec<Action> {
+        let mut all = Vec::new();
+        let mut events = Some(events);
+        for _ in 0..n {
+            *clock += 1.0 / 60.0;
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))), time: Some(*clock),
+                                       events: events.take().unwrap_or_default(), ..Default::default() };
+            let data = snapshot(vec![]);
+            let mut deltas = ctx.run_ui(raw, |root| all.extend(ui.show(root, 1.0, &data, false))).textures_delta;
+            deltas.clear();
+        }
+        all
+    }
+
+    fn closes(actions: &[Action]) -> bool {
+        actions.iter().any(|a| matches!(a, Action::Close))
+    }
+
+    #[test]
+    fn an_icon_opens_its_page_over_it_and_closes_it() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let (mut ui, mut clock) = (Ui::default(), 0.0);
+        run_at(&ctx, &mut ui, &mut clock, vec![], 2);
+        assert!(!ui.spots.contains_key("servers"), "not in a game: no servers to list");
+        let narrow = ui.spots["alts"].width();
+        let at = ui.spots["alts"].center();
+        let tap = |ui: &mut Ui, clock: &mut f64, at: Pos2| {
+            run_at(&ctx, ui, clock, vec![egui::Event::PointerMoved(at)], 1);
+            run_at(&ctx, ui, clock, vec![click(at, true)], 1);
+            run_at(&ctx, ui, clock, vec![click(at, false)], 20)
+        };
+        assert!(!closes(&tap(&mut ui, &mut clock, at)));
+        assert!(ui.page == Some(Card::Alts));
+        assert!(ui.spots["alts"].width() > narrow + 20.0, "it shows its name");
+        let page = ui.spots["page:alts"];
+        assert_eq!(page.max.y, 800.0 - BAR_BOTTOM - BAR_HEIGHT - PAGE_GAP);
+        // folded away by the white bar: the page is still there for the next time
+        let grip = pos2(640.0, 800.0 - BAR_BOTTOM - BAR_HEIGHT + 7.0);
+        assert!(closes(&tap(&mut ui, &mut clock, grip)));
+        assert!(ui.page == Some(Card::Alts));
+        ui.opened();
+        run_at(&ctx, &mut ui, &mut clock, vec![], 2);
+        let at = ui.spots["alts"].center();
+        tap(&mut ui, &mut clock, at);
+        assert!(ui.page.is_none());
+    }
+
+    #[test]
+    fn the_bar_is_dragged_snaps_back_and_goes_home() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let (mut ui, mut clock) = (Ui::default(), 0.0);
+        run_at(&ctx, &mut ui, &mut clock, vec![], 2);
+        let drag = |ui: &mut Ui, clock: &mut f64, from: Pos2, by: egui::Vec2| {
+            run_at(&ctx, ui, clock, vec![egui::Event::PointerMoved(from)], 1);
+            let mut all = run_at(&ctx, ui, clock, vec![click(from, true)], 1);
+            for i in 1..=10 {
+                all.extend(run_at(&ctx, ui, clock, vec![egui::Event::PointerMoved(from + by * (i as f32 / 10.0))], 1));
+            }
+            // held still before it's let go
+            all.extend(run_at(&ctx, ui, clock, vec![], 20));
+            all.extend(run_at(&ctx, ui, clock, vec![click(from + by, false)], 2));
+            all
+        };
+        // by an icon, which isn't clicked by it
+        let from = ui.spots["alts"].center();
+        let actions = drag(&mut ui, &mut clock, from, vec2(-200.0, -500.0));
+        assert!(!closes(&actions) && ui.page.is_none());
+        assert_eq!(sent_pins(&actions), Some(vec!["bar".to_string()]));
+        assert!((ui.spots["alts"].center() - (from + vec2(-200.0, -500.0))).length() < 1.0);
+        // up there its pages hang under it
+        let at = ui.spots["alts"].center();
+        run_at(&ctx, &mut ui, &mut clock, vec![click(at, true)], 1);
+        run_at(&ctx, &mut ui, &mut clock, vec![click(at, false)], 20);
+        assert!(ui.spots["page:alts"].min.y > ui.spots["alts"].max.y);
+        ui.page = None;
+        run_at(&ctx, &mut ui, &mut clock, vec![], 20);
+        // a double click on its white bar sends it home
+        let grip = pos2((ui.spots["home"].min.x + ui.spots["settings"].max.x) / 2.0, ui.spots["home"].min.y + 7.0);
+        run_at(&ctx, &mut ui, &mut clock, vec![egui::Event::PointerMoved(grip)], 1);
+        let mut actions = Vec::new();
+        for pressed in [true, false, true, false] {
+            actions.extend(run_at(&ctx, &mut ui, &mut clock, vec![click(grip, pressed)], 1));
+        }
+        actions.extend(run_at(&ctx, &mut ui, &mut clock, vec![], 40));
+        assert!(!closes(&actions));
+        assert_eq!(sent_pins(&actions), Some(vec![]));
+        assert!((ui.spots["alts"].center() - from).length() < 1.0);
+        // a little nudge snaps back
+        drag(&mut ui, &mut clock, from, vec2(12.0, -12.0));
+        assert!(ui.moved.is_none() && (ui.spots["alts"].center() - from).length() < 1.0);
+    }
+
+    #[test]
+    fn a_page_dragged_by_its_top_comes_off_the_bar() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let (mut ui, mut clock) = (Ui { page: Some(Card::Games), ..Default::default() }, 0.0);
+        run_at(&ctx, &mut ui, &mut clock, vec![], 20);
+        let was = ui.spots["page:games"].min;
+        let from = was + vec2(60.0, 30.0);
+        run_at(&ctx, &mut ui, &mut clock, vec![egui::Event::PointerMoved(from)], 1);
+        run_at(&ctx, &mut ui, &mut clock, vec![click(from, true)], 1);
+        for i in 1..=10 {
+            run_at(&ctx, &mut ui, &mut clock, vec![egui::Event::PointerMoved(from + vec2(-15.0, -30.0) * i as f32)], 1);
+        }
+        run_at(&ctx, &mut ui, &mut clock, vec![click(from + vec2(-150.0, -300.0), false)], 2);
+        assert!(ui.is_shown("games") && ui.page.is_none());
+        assert!((ui.spots["page:games"].min - (was + vec2(-150.0, -300.0))).length() < 8.0);
     }
 
     #[test]
     fn a_recent_game_starts_here() {
         let ctx = egui::Context::default();
         setup(&ctx);
-        let mut ui = Ui { drop: Drop::Games, ..Default::default() };
+        let mut ui = Ui { page: Some(Card::Games), ..Default::default() };
         frame(&ctx, &mut ui, 1.0, vec![], false, vec![]);
         frame(&ctx, &mut ui, 1.0, vec![], false, vec![]);
-        // the first row, under the drop-down's title (it hangs from the bar's trailing end)
-        let width = BAR_WIDEST.min(1280.0 - 48.0);
-        let right = 640.0 + width / 2.0;
-        let at = pos2(right - 220.0, BAR_TOP + BAR_HEIGHT + 8.0 + 20.0 + 40.0 + 28.0);
+        // the first row, under the page's top
+        let at = ui.spots["page:games"].min + vec2(100.0, 56.0 + 12.0 + 28.0);
         let actions = clicked(&ctx, &mut ui, at);
         let ran: Vec<&Vec<String>> = actions.iter().filter_map(|a| match a {
             Action::Send(ToMace::Run { args, .. }) => Some(args),
@@ -1839,14 +2229,12 @@ mod clicks {
             run(ui, vec![click(at, false)], data)
         };
         run(&mut ui, vec![], &data);
-        // the puzzle piece: left of the six built-in buttons, which go from the bar's trailing end
-        let width = BAR_WIDEST.min(1280.0 - 48.0);
-        let right = 640.0 + width / 2.0;
-        let x = right - INSET - 6.0 * (CONTROL + BUTTON_GAP) - CONTROL / 2.0;
-        tap(&mut ui, pos2(x, BAR_TOP + BAR_HEIGHT / 2.0), &data);
-        assert!(ui.drop == Drop::Plugins);
+        let icon = ui.spots["plugins"].center();
+        tap(&mut ui, icon, &data);
+        assert!(ui.page == Some(Card::Plugins));
+        run(&mut ui, vec![], &data);
         // its first row: the plugin's widget goes on screen, and the plugin hears its menu is showing
-        let row = pos2(right - 220.0, BAR_TOP + BAR_HEIGHT + 8.0 + 20.0 + 49.0 + 26.0);
+        let row = ui.spots["page:plugins"].min + vec2(100.0, 56.0 + 12.0 + 26.0);
         let actions = tap(&mut ui, row, &data);
         assert_eq!(sent_pins(&actions), Some(vec!["plugin:p/b".to_string()]));
         assert!(ui.is_shown("plugin:p/b"));
@@ -1927,7 +2315,7 @@ mod clicks {
     fn a_plugin_menu_draws() {
         let ctx = egui::Context::default();
         setup(&ctx);
-        let mut ui = Ui { drop: Drop::Plugin, plugin_drop: Some(("notes".into(), "notes".into())), ..Default::default() };
+        let mut ui = Ui { page: Some(Card::Plugin("notes".into(), "notes".into())), ..Default::default() };
         let mut data = snapshot(vec![]);
         data.plugins = vec![PluginButton { plugin: "notes".into(), id: "notes".into(), icon: "sticky_note_2".into(),
                                            tip: "Notes".into(), badge: None, idle: false }];
@@ -1955,7 +2343,7 @@ mod clicks {
     fn a_drop_down_pinned_stays_and_its_plugin_keeps_drawing() {
         let ctx = egui::Context::default();
         setup(&ctx);
-        let mut ui = Ui { drop: Drop::Plugin, plugin_drop: Some(("p".into(), "b".into())), ..Default::default() };
+        let mut ui = Ui { page: Some(Card::Plugin("p".into(), "b".into())), ..Default::default() };
         let mut data = snapshot(vec![]);
         data.plugins = vec![PluginButton { plugin: "p".into(), id: "b".into(), icon: "star".into(), tip: "P".into(), badge: None, idle: false }];
         let menu: Menu = serde_json::from_str(r#"{"title":"P","children":[{"type":"progress","value":5,"max":10,"rate":1}]}"#).unwrap();
@@ -1969,15 +2357,15 @@ mod clicks {
             actions
         };
         assert_eq!(sent_plugin(&run(&mut ui, 1.0, vec![], &data)), [(String::new(), "open".to_string(), None)]);
-        // the pin, in the drop-down's top right corner (it hangs from the bar's trailing end)
-        let width = BAR_WIDEST.min(1280.0 - 48.0);
-        let right = 640.0 + width / 2.0;
-        let pin = pos2(right - 14.0 - 16.0, BAR_TOP + BAR_HEIGHT + 8.0 + 14.0 + 16.0);
+        // the pin, in the page's top right corner
+        run(&mut ui, 1.0, vec![], &data);
+        let page = ui.spots["page:plugin:p/b"];
+        let pin = pos2(page.max.x - 10.0 - 16.0, page.min.y + 28.0);
         run(&mut ui, 1.0, vec![egui::Event::PointerMoved(pin)], &data);
         run(&mut ui, 1.0, vec![click(pin, true)], &data);
         let actions = run(&mut ui, 1.0, vec![click(pin, false)], &data);
         assert_eq!(sent_pins(&actions), Some(vec!["plugin:p/b".to_string()]));
-        assert!(ui.drop == Drop::None);
+        assert!(ui.page.is_none());
         // closed: still drawn, and the plugin still told it's showing (no "close")
         let actions = run(&mut ui, 0.0, vec![], &data);
         assert!(sent_plugin(&actions).is_empty(), "{:?}", sent_plugin(&actions));
@@ -2049,7 +2437,7 @@ mod clicks {
         };
         run(&mut ui, vec![], &data);
         // its corner (a card with a title: the top right)
-        let close = pos2(100.0 + 440.0 - 14.0 - 16.0, 100.0 + 14.0 + 16.0);
+        let close = pos2(100.0 + 440.0 - 10.0 - 16.0, 100.0 + 28.0);
         run(&mut ui, vec![egui::Event::PointerMoved(close)], &data);
         run(&mut ui, vec![click(close, true)], &data);
         let actions = run(&mut ui, vec![click(close, false)], &data);

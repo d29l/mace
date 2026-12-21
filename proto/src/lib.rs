@@ -145,9 +145,9 @@ impl Default for Theme {
     fn default() -> Self {
         let c = |s: &str| s.to_string();
         Theme {
-            background: c("#242426"), surface: c("#2f2f32"), surface_hover: c("#3a3a3e"), border: c("#3f3f44"),
-            text: c("#ededef"), subtext: c("#a1a1a8"), accent: c("#d8d8dc"), on_accent: c("#1c1c1e"),
-            danger: c("#e66b6b"),
+            background: c("#141416"), surface: c("#1d1d20"), surface_hover: c("#28282c"), border: c("#35353b"),
+            text: c("#f5f5f7"), subtext: c("#a6a6af"), accent: c("#f5f5f7"), on_accent: c("#141416"),
+            danger: c("#f2555a"),
         }
     }
 }

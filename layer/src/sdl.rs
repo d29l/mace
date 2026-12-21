@@ -281,7 +281,8 @@ fn main_tick() {
             release(s, input.window.load(Ordering::Relaxed), input.release_held());
             if (s.get_relative)(window) {
                 // put the pointer on the bar before the game lets go of it
-                (s.warp_mouse)(window, w as f32 / 2.0, crate::ui::BAR_TOP + crate::ui::BAR_HEIGHT / 2.0);
+                let (x, y) = crate::ui::pointer_home(w as f32, h as f32);
+                (s.warp_mouse)(window, x, y);
                 (s.set_relative)(window, false);
             }
             (s.show_cursor)();

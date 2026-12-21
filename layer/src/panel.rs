@@ -14,9 +14,9 @@ use crate::{client, debug, note, pace, sdl};
 
 pub static INPUT: Input = Input::new();
 
-/// Coming in eases out over a little longer than going away.
+/// Coming in goes a little past its place and settles; going away speeds up.
 const OPEN_SECONDS: f32 = 0.24;
-const CLOSE_SECONDS: f32 = 0.16;
+const CLOSE_SECONDS: f32 = 0.18;
 
 static DISABLED: AtomicBool = AtomicBool::new(false);
 /// Open, sliding or showing toasts: the only thing the present hook checks otherwise.
@@ -124,7 +124,10 @@ struct Panel {
     ctx: egui::Context,
     ui: Ui,
     open: bool,
+    /// How far in the bar is, where it was when it last set off, and how much of the way there has gone by (0..1).
     progress: f32,
+    from: f32,
+    way: f32,
     last: Instant,
     start: Instant,
     frames: u64,
@@ -133,12 +136,20 @@ struct Panel {
 
 static PANEL: Mutex<Option<Panel>> = Mutex::new(None);
 
-fn ease(t: f32) -> f32 {
-    1.0 - (1.0 - t).powi(3)
+fn ease_in(t: f32) -> f32 {
+    t * t * t
+}
+
+/// Out, past the end and back to it.
+fn ease_out_back(t: f32) -> f32 {
+    let (s, t) = (1.3, t - 1.0);
+    1.0 + (s + 1.0) * t * t * t + s * t * t
 }
 
 fn open_panel(p: &mut Panel) {
     p.open = true;
+    (p.from, p.way) = (p.progress, 0.0);
+    p.ui.folding = false;
     // while closed no frames ran: the slide starts from now, not from the last frame drawn
     p.last = Instant::now();
     INPUT.captured.store(true, Ordering::Relaxed);
@@ -150,6 +161,8 @@ fn open_panel(p: &mut Panel) {
 
 fn close_panel(p: &mut Panel) {
     p.open = false;
+    (p.from, p.way) = (p.progress, 0.0);
+    p.ui.folding = true;
     INPUT.captured.store(false, Ordering::Relaxed);
     client::send(&ToMace::Event { what: "closed".into() });
 }
@@ -164,7 +177,7 @@ pub fn frame(extent: vk::Extent2D) -> Option<Frame> {
     let p = guard.get_or_insert_with(|| {
         let ctx = egui::Context::default();
         crate::ui::setup(&ctx);
-        Panel { ctx, ui: Ui::default(), open: false, progress: 0.0, last: Instant::now(), start: Instant::now(),
+        Panel { ctx, ui: Ui::default(), open: false, progress: 0.0, from: 0.0, way: 1.0, last: Instant::now(), start: Instant::now(),
                 frames: 0, asked: Instant::now() }
     });
     p.frames += 1;
@@ -178,8 +191,8 @@ pub fn frame(extent: vk::Extent2D) -> Option<Frame> {
     let dt = if debug::test_clock() { 1.0 / 60.0 } else { p.last.elapsed().as_secs_f32().min(1.0 / 30.0) };
     p.last = Instant::now();
     let target = if p.open { 1.0 } else { 0.0 };
-    let step = dt / if p.open { OPEN_SECONDS } else { CLOSE_SECONDS };
-    p.progress = if p.progress < target { (p.progress + step).min(target) } else { (p.progress - step).max(target) };
+    p.way = (p.way + dt / if p.open { OPEN_SECONDS } else { CLOSE_SECONDS }).min(1.0);
+    p.progress = if p.way >= 1.0 { target } else { p.from + (target - p.from) * if p.open { ease_out_back(p.way) } else { ease_in(p.way) } };
     let toasts = TOAST_PENDING.swap(false, Ordering::AcqRel) || p.ui.has_toasts();
     let showing = p.open || p.progress > 0.0 || toasts || PINNED.load(Ordering::Acquire);
     VISIBLE.store(showing, Ordering::Release);
@@ -250,7 +263,7 @@ pub fn frame(extent: vk::Extent2D) -> Option<Frame> {
         raw.events.push(egui::Event::Paste(text));
     }
     let data = crate::ui::Snapshot::take();
-    let progress = ease(p.progress);
+    let progress = p.progress;
     let mut actions = Vec::new();
     let ui = &mut p.ui;
     let output = p.ctx.run_ui(raw, |root| actions = ui.show(root, progress, &data, escape));
@@ -272,7 +285,7 @@ pub fn frame(extent: vk::Extent2D) -> Option<Frame> {
     }
     let primitives = p.ctx.tessellate(output.shapes, output.pixels_per_point);
     // dimmed by the UI; blurred too only when that's asked for
-    let blur = if data.config.as_ref().is_some_and(|c| c.blur) { progress } else { 0.0 };
+    let blur = if data.config.as_ref().is_some_and(|c| c.blur) { progress.clamp(0.0, 1.0) } else { 0.0 };
     Some(Frame { blur, ppp: output.pixels_per_point, primitives, textures: Deltas(output.textures_delta), dump })
 }
 

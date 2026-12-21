@@ -8,7 +8,7 @@ use std::time::Instant;
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, Sense, Ui as EUi, Vec2, pos2, vec2};
 use mace_proto::Node;
 
-use super::{Action, Colors, PluginAt, Snapshot, Ui, bold, paint_icon, regular, small, title, two_lines_at};
+use super::{Action, Colors, PluginAt, Snapshot, Ui, bold, paint_icon, regular, two_lines_at};
 
 fn gap_of(name: &str) -> f32 {
     match name {
@@ -108,28 +108,8 @@ impl Ui {
     pub(super) fn plugin_menu(&mut self, ui: &mut EUi, c: Colors, d: &Snapshot, plugin: &str, button: &str,
                               actions: &mut Vec<Action>) {
         let (plugin, button) = (plugin.to_string(), button.to_string());
-        ui.spacing_mut().item_spacing.y = 2.0;
-        // the title stops short of the card's pin
-        let header = ui.available_width() - 40.0;
-        let Some((menu, arrived)) = d.menus.get(&(plugin.clone(), button.clone())).cloned() else {
-            let tip = d.plugins.iter().find(|p| p.plugin == plugin && p.id == button).map_or("", |p| p.tip.as_str());
-            ui.scope(|ui| {
-                ui.set_max_width(header);
-                title(ui, c, tip, 16.0);
-                small(ui, c, "Loading…");
-            });
-            return;
-        };
-        if !menu.title.is_empty() {
-            ui.scope(|ui| {
-                ui.set_max_width(header);
-                title(ui, c, &menu.title, 16.0);
-                if let Some(subtitle) = menu.subtitle.as_deref().filter(|s| !s.is_empty()) {
-                    small(ui, c, subtitle);
-                }
-            });
-            ui.add_space(8.0);
-        }
+        // (its title is the card's)
+        let Some((menu, arrived)) = d.menus.get(&(plugin.clone(), button.clone())).cloned() else { return };
         let height = (ui.max_rect().bottom() - ui.cursor().top()).max(40.0);
         egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(height).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -259,7 +239,7 @@ impl Ui {
                 let sense = if key.is_some() { Sense::click() } else { Sense::hover() };
                 let response = ui.interact(rect, id, sense);
                 if key.is_some() && response.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::same(12), c.hover);
+                    ui.painter().rect_filled(rect, CornerRadius::same(10), c.hover);
                 }
                 let picture = Rect::from_center_size(pos2(rect.min.x + 12.0 + 18.0, rect.center().y), vec2(36.0, 36.0));
                 let mut x = rect.min.x + 12.0;
@@ -289,7 +269,7 @@ impl Ui {
             Node::Toggle { label, value, key } => {
                 let response = ui.interact(rect, id, Sense::click());
                 if response.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::same(12), c.hover);
+                    ui.painter().rect_filled(rect, CornerRadius::same(10), c.hover);
                 }
                 let switch = Rect::from_center_size(pos2(rect.max.x - 12.0 - 18.0, rect.center().y), vec2(36.0, 20.0));
                 let galley = text_galley(ui, c, label, "", "", 1, switch.min.x - 12.0 - (rect.min.x + 12.0));
