@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Align2, Color32, CornerRadius, FontFamily, FontId, Rect, Response, Sense, Ui as EUi, pos2, vec2};
 use mace_proto::{Account, Config, Game, Menu, Pin, PluginButton, PublicServer, ServerPage, Sort, State, Theme, ToMace};
@@ -34,6 +34,10 @@ const CONTROL: f32 = 40.0;
 const BUTTON_GAP: f32 = 4.0;
 /// How long a toast stays, in seconds.
 const TOAST_SECONDS: f32 = 4.5;
+/// How long a page of servers may take before it counts as lost.
+const PAGE_TIMEOUT: Duration = Duration::from_secs(15);
+/// After a page couldn't be had, how long until it's asked for again.
+const PAGE_RETRY: Duration = Duration::from_secs(5);
 
 pub enum Action {
     Close,
@@ -566,6 +570,10 @@ struct Browser {
     next: Option<String>,
     /// The cursor of the page being waited for (Some(None): the first page).
     waiting: Option<Option<String>>,
+    /// When that page was asked for.
+    asked: Option<Instant>,
+    /// The next page couldn't be had: not asked for again before this.
+    retry: Option<Instant>,
     error: String,
 }
 
@@ -1396,6 +1404,8 @@ impl Ui {
             self.browser.error.clear();
         }
         self.browser.waiting = Some(cursor.clone());
+        self.browser.asked = Some(Instant::now());
+        self.browser.retry = None;
         actions.push(Action::Send(ToMace::Servers { place: self.browser.place.clone(), sort: self.browser.sort, cursor }));
     }
 
@@ -1405,6 +1415,13 @@ impl Ui {
             return;
         }
         b.waiting = None;
+        b.error = page.error.clone();
+        if page.cursor.is_some() && !page.error.is_empty() {
+            // the list goes on after this page: keep its place and ask again in a while
+            b.next = page.cursor.clone();
+            b.retry = Some(Instant::now() + PAGE_RETRY);
+            return;
+        }
         if page.cursor.is_none() {
             b.list.clear();
         }
@@ -1414,7 +1431,21 @@ impl Ui {
             }
         }
         b.next = page.next.clone();
-        b.error = page.error.clone();
+    }
+
+    /// A page Mace never answered (it was restarted, say) isn't waited for forever.
+    fn give_up_on_lost_page(&mut self) {
+        let b = &mut self.browser;
+        if b.asked.is_some_and(|at| at.elapsed() >= PAGE_TIMEOUT)
+            && let Some(cursor) = b.waiting.clone()
+        {
+            let (place, sort) = (b.place.clone(), b.sort);
+            if cursor.is_none() && !b.list.is_empty() {
+                b.waiting = None; // a refresh: what's there stays
+                return;
+            }
+            self.take_page(&ServerPage { place, sort, cursor, error: "No answer; try again".into(), ..Default::default() });
+        }
     }
 
     fn join(&mut self, actions: &mut Vec<Action>, me: &str, server: &PublicServer) {
@@ -1433,6 +1464,7 @@ impl Ui {
             return;
         };
         let here = game.job.clone();
+        self.give_up_on_lost_page();
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -1499,9 +1531,12 @@ impl Ui {
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
                 if self.browser.waiting.is_some() {
                     ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Loading more…", regular(12.5), c.subtext);
+                } else if !self.browser.error.is_empty() {
+                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, &self.browser.error, regular(12.5), c.subtext);
                 }
                 // reaching the end loads the next page
-                if ui.is_rect_visible(rect) && self.browser.waiting.is_none() {
+                let due = self.browser.retry.is_none_or(|at| Instant::now() >= at);
+                if ui.is_rect_visible(rect) && self.browser.waiting.is_none() && due {
                     more = true;
                 }
             }
@@ -1706,6 +1741,58 @@ mod clicks {
         assert_eq!(ran, [&vec!["start".to_string(), "main".into(), "roblox://experiences/start?placeId=1537690962".into()]]);
         assert!(actions.iter().any(|a| matches!(a, Action::Close)));
         assert_eq!(ago(0.0, 7200.0), "2 h ago");
+    }
+
+    fn server_page(cursor: Option<&str>, next: Option<&str>, ids: &[&str], error: &str) -> ServerPage {
+        ServerPage {
+            place: "1818".into(), cursor: cursor.map(String::from), next: next.map(String::from), error: error.into(),
+            list: ids.iter().map(|id| PublicServer { id: id.to_string(), ..Default::default() }).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_page_that_fails_doesnt_end_the_server_list() {
+        let mut ui = Ui { browser: Browser { place: "1818".into(), ..Default::default() }, ..Default::default() };
+        let mut actions = Vec::new();
+        ui.ask_page(&mut actions, None);
+        ui.take_page(&server_page(None, Some("two"), &["a"], ""));
+        ui.ask_page(&mut actions, Some("two".into()));
+        ui.take_page(&server_page(Some("two"), None, &[], "Rate limited; try again shortly"));
+        assert_eq!(ui.browser.next.as_deref(), Some("two"), "the same page is still to come");
+        assert!(ui.browser.waiting.is_none() && ui.browser.retry.is_some());
+        assert_eq!(ui.browser.list.len(), 1);
+        // asked again, it carries on
+        ui.ask_page(&mut actions, Some("two".into()));
+        ui.take_page(&server_page(Some("two"), None, &["b"], ""));
+        assert_eq!(ui.browser.list.len(), 2);
+        assert!(ui.browser.next.is_none() && ui.browser.error.is_empty() && ui.browser.retry.is_none());
+    }
+
+    #[test]
+    fn a_page_never_answered_is_given_up_on() {
+        let mut ui = Ui { browser: Browser { place: "1818".into(), ..Default::default() }, ..Default::default() };
+        let mut actions = Vec::new();
+        let long_ago = Instant::now().checked_sub(PAGE_TIMEOUT).unwrap();
+        ui.ask_page(&mut actions, None);
+        ui.give_up_on_lost_page();
+        assert!(ui.browser.waiting.is_some(), "it has only just been asked for");
+        ui.browser.asked = Some(long_ago);
+        ui.give_up_on_lost_page();
+        assert!(ui.browser.waiting.is_none() && !ui.browser.error.is_empty());
+        ui.ask_page(&mut actions, None);
+        ui.take_page(&server_page(None, Some("two"), &["a"], ""));
+        ui.ask_page(&mut actions, Some("two".into()));
+        ui.browser.asked = Some(long_ago);
+        ui.give_up_on_lost_page();
+        assert!(ui.browser.waiting.is_none());
+        assert_eq!(ui.browser.next.as_deref(), Some("two"));
+        // a refresh that's lost leaves the list as it was
+        ui.ask_page(&mut actions, None);
+        ui.browser.asked = Some(long_ago);
+        ui.give_up_on_lost_page();
+        assert!(ui.browser.waiting.is_none());
+        assert_eq!(ui.browser.list.len(), 1);
     }
 
     #[test]
