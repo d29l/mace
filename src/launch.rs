@@ -423,7 +423,17 @@ const HAND_OVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(if
 pub fn start(account: &Account, link: Option<&str>, dry_run: bool, remember: bool) -> anyhow::Result<Vec<String>> {
     let config = settings::load();
     let url = resolve_link(link, account)?;
-    let live = processes::running(&accounts::accounts(), None).remove(&account.id).unwrap_or_default();
+    let mut live = processes::running(&accounts::accounts(), None).remove(&account.id).unwrap_or_default();
+    // (one Mace is still starting has no window yet either)
+    let starting = supervisor::read_status(&account.id).get("state").and_then(|s| s.as_str())
+        .is_some_and(|s| !["running", "failed", "done"].contains(&s));
+    if !dry_run && !starting && processes::stuck(account, &live) {
+        supervisor::note_for(&account.id, "Roblox closed its window but didn't quit; stopping it and starting again");
+        if !processes::stop(account, &accounts::accounts(), std::time::Duration::ZERO) {
+            bail!("{}'s last Roblox is stuck and couldn't be stopped", account.name());
+        }
+        live.clear();
+    }
     if !live.is_empty() && url.is_none() {
         processes::focus(&live);
         return Ok(Vec::new());

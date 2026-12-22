@@ -143,6 +143,41 @@ fn pid_of(window: &Value) -> i64 {
     window.get("pid").and_then(Value::as_i64).unwrap_or(-1)
 }
 
+/// Whether `clients` (what `hyprctl clients -j` said) has no window of `pids`.
+/// False when it can't be read: that says nothing about the windows.
+fn no_window(clients: &str, pids: &[i32]) -> bool {
+    serde_json::from_str::<Vec<Value>>(clients).is_ok_and(|all| !all.iter().any(|w| pids.contains(&(pid_of(w) as i32))))
+}
+
+/// How long ago `pid` started.
+fn age(pid: i32) -> Option<Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // the name, in brackets, may have spaces; the start is the 20th field after it
+    let started: f64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
+    let uptime: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
+    // SAFETY: sysconf only reads a constant.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    Some(Duration::from_secs_f64((uptime - started / ticks).max(0.0)))
+}
+
+/// A client younger than this may still be about to open its window.
+const WINDOW_DUE: Duration = Duration::from_secs(30);
+
+/// Whether the account's Roblox (`live`) closed its window but never quit.
+/// Roblox starts a new copy of itself for some links, and the old one can hang
+/// on its way out; it would be given every later link and do nothing with it.
+pub fn stuck(account: &Account, live: &[i32]) -> bool {
+    if !*HYPRLAND || live.is_empty() || !live.iter().all(|pid| age(*pid).is_some_and(|a| a > WINDOW_DUE)) {
+        return false;
+    }
+    let windowless = || no_window(&hyprctl(&["clients", "-j"]), &prefix_pids(&account.prefix, false, None));
+    // looked at twice, in case it's just swapping one window for another
+    windowless() && {
+        std::thread::sleep(Duration::from_secs(1));
+        windowless()
+    }
+}
+
 pub fn window_of(pids: &[i32]) -> Option<Value> {
     windows().into_iter().find(|w| pids.contains(&(pid_of(w) as i32)))
 }
@@ -385,4 +420,29 @@ pub fn set_muted(account: &Account, mute: Option<bool>) -> Option<bool> {
         }
     }
     Some(mute)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_client_without_a_window_is_told_from_no_answer() {
+        let clients = r#"[{"pid": 10, "class": "kitty"}, {"pid": 20, "class": "com.roblox.RobloxPlayer"}]"#;
+        assert!(!no_window(clients, &[19, 20]));
+        assert!(no_window(clients, &[19, 21]));
+        assert!(no_window("[]", &[20]));
+        assert!(!no_window("", &[20])); // hyprctl failed
+        assert!(!no_window("Couldn't connect", &[20]));
+    }
+
+    #[test]
+    fn a_process_that_just_started_is_young() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(age(child.id() as i32).unwrap() < WINDOW_DUE);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(age(1).unwrap() >= age(std::process::id() as i32).unwrap());
+        assert_eq!(age(-1), None);
+    }
 }
