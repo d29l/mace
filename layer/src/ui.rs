@@ -626,8 +626,15 @@ struct Toast {
     at: Instant,
 }
 
-#[derive(Default)]
+/// Mace's own pages. They're about the server you're in, so they close when you leave it.
+const OWN_PAGES: [&str; 5] = ["home", "servers", "games", "alts", "plugins"];
+
 pub struct Ui {
+    /// The server (its job) this account was in when last looked.
+    job: Option<String>,
+    /// Pinned pages closed in this game since they were about a server that was
+    /// left: only here (the pins are every game's), until their icon brings them back.
+    put_away: Vec<String>,
     /// The page on the bar.
     page: Option<Card>,
     /// The panel is closing: the page is gone at once, the bar slides out.
@@ -674,6 +681,41 @@ pub struct Ui {
     masks: HashMap<String, (Avatar, egui::TextureHandle)>,
     /// What's typed in plugin menus' text fields: (the value Mace gave, the text now), by place in the menu.
     inputs: HashMap<String, (String, String)>,
+}
+
+impl Default for Ui {
+    fn default() -> Ui {
+        Ui {
+            job: Default::default(),
+            put_away: OWN_PAGES.map(String::from).to_vec(),
+            page: Default::default(),
+            folding: Default::default(),
+            reopened: Default::default(),
+            moved: Default::default(),
+            held: Default::default(),
+            returning: Default::default(),
+            handle_clicked: Default::default(),
+            heights: Default::default(),
+            styled: Default::default(),
+            #[cfg(test)]
+            spots: Default::default(),
+            next_id: Default::default(),
+            muted: Default::default(),
+            avatars: Default::default(),
+            browser: Default::default(),
+            toasts: Default::default(),
+            told_open: Default::default(),
+            pins: Default::default(),
+            seen_pins: Default::default(),
+            dragging: Default::default(),
+            seeks: Default::default(),
+            sizes: Default::default(),
+            hits: Default::default(),
+            screen: Default::default(),
+            masks: Default::default(),
+            inputs: Default::default(),
+        }
+    }
 }
 
 impl Ui {
@@ -801,6 +843,7 @@ impl Ui {
     fn set_pin(&mut self, id: &str, at: Option<egui::Pos2>, actions: &mut Vec<Action>) {
         self.pins.retain(|p| p.id != id);
         if let Some(at) = at {
+            self.put_away.retain(|x| x != id);
             self.pins.push(Pin { id: id.into(), x: at.x, y: at.y, w: 0.0, h: 0.0, hidden: false });
         }
         actions.push(Action::Send(ToMace::Pins { pins: self.pins.clone() }));
@@ -897,6 +940,7 @@ impl Ui {
         self.hits.clear();
         self.screen = Some(root.ctx().content_rect());
         self.sync_pins(d);
+        self.follow_server(d);
         // as at the start of the frame: one pinned in it shows from the next (or its pin would take the same click)
         let pinned_before = self.pins.clone();
         let open = progress > 0.0;
@@ -928,7 +972,7 @@ impl Ui {
         }
         // what's pinned stays where it was put (inside the screen), the panel open or not
         for pin in pinned_before {
-            if pin.hidden {
+            if !self.is_shown(&pin.id) {
                 continue;
             }
             let Some(card) = Card::from_id(&pin.id).filter(|card| Self::card_exists(card, d)) else { continue };
@@ -1432,16 +1476,36 @@ impl Ui {
         }
     }
 
-    /// Whether a pinned card is on screen (not turned off from the bar).
+    /// Whether a pinned card is on screen (not turned off from the bar, nor put away here).
     fn is_shown(&self, id: &str) -> bool {
-        self.pins.iter().any(|p| p.id == id && !p.hidden)
+        self.pins.iter().any(|p| p.id == id && !p.hidden) && !self.put_away.iter().any(|x| x == id)
+    }
+
+    /// Whether anything pinned is on screen.
+    pub fn shows_pins(&self) -> bool {
+        self.pins.iter().any(|p| self.is_shown(&p.id))
+    }
+
+    /// Leaving a server, or going to another, closes Mace's pages (plugins' widgets stay).
+    fn follow_server(&mut self, d: &Snapshot) {
+        let Some(me) = d.me() else { return };
+        let job = me.server.map(|s| s.job);
+        if self.job.is_some() && self.job != job {
+            self.put_away = OWN_PAGES.map(String::from).to_vec();
+            if !matches!(self.page, Some(Card::Plugin(..))) {
+                self.page = None;
+            }
+        }
+        self.job = job;
     }
 
     /// Turn a widget (a pinned card) off or on from the bar, kept where it
     /// was; one never pinned shows at the top right.
     fn toggle_shown(&mut self, id: &str, actions: &mut Vec<Action>) {
+        let show = !self.is_shown(id);
+        self.put_away.retain(|x| x != id);
         match self.pins.iter_mut().find(|p| p.id == id) {
-            Some(pin) => pin.hidden = !pin.hidden,
+            Some(pin) => pin.hidden = !show,
             None => {
                 let screen = self.screen.unwrap_or(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0)));
                 let w = Card::from_id(id).map_or(440.0, |c| c.width());
@@ -1731,6 +1795,9 @@ impl Ui {
             return;
         };
         let here = game.job.clone();
+        if self.browser.place != game.place {
+            self.browse(actions, &game.place);
+        }
         self.give_up_on_lost_page();
         // quick picks, from what's loaded; then the order
         let others: Vec<PublicServer> = self.browser.list.iter().filter(|s| s.id != here).cloned().collect();
@@ -1981,6 +2048,51 @@ mod clicks {
 
     fn closes(actions: &[Action]) -> bool {
         actions.iter().any(|a| matches!(a, Action::Close))
+    }
+
+    #[test]
+    fn leaving_a_server_closes_the_pages_and_a_new_one_loads_its_own_list() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let mut ui = Ui::default();
+        let run = |ui: &mut Ui, data: &Snapshot| {
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))), ..Default::default() };
+            let mut actions = Vec::new();
+            // the dock itself is closed
+            let mut deltas = ctx.run_ui(raw, |root| actions = ui.show(root, 0.0, data)).textures_delta;
+            deltas.clear();
+            actions
+        };
+        let at = |server: Option<(&str, &str)>| {
+            let mut data = snapshot(vec![]);
+            let mut state = (**data.state.as_ref().unwrap()).clone();
+            state.accounts[0].server = server.map(|(place, job)| mace_proto::Server { place: place.into(), job: job.into(), ..Default::default() });
+            data.state = Some(Arc::new(state));
+            data.plugins = vec![PluginButton { plugin: "p".into(), id: "b".into(), icon: "star".into(), tip: "P".into(), badge: None, idle: false }];
+            data.config.as_mut().unwrap().pins = ["servers", "plugin:p/b"].map(|id| Pin { id: id.into(), x: 50.0, y: 50.0, ..Default::default() }).into();
+            data
+        };
+        let asked = |actions: &[Action]| actions.iter().filter_map(|a| match a {
+            Action::Send(ToMace::Servers { place, .. }) => Some(place.clone()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        // left out in a game before this one: not here
+        assert!(asked(&run(&mut ui, &at(Some(("1", "a"))))).is_empty());
+        assert!(!ui.is_shown("servers") && ui.is_shown("plugin:p/b"));
+        // out, it loads by itself, once
+        ui.toggle_shown("servers", &mut Vec::new());
+        assert!(ui.is_shown("servers"));
+        assert_eq!(asked(&run(&mut ui, &at(Some(("1", "a"))))), ["1"]);
+        assert!(asked(&run(&mut ui, &at(Some(("1", "a"))))).is_empty());
+        // another server: closed here, though still pinned for the other games
+        let actions = run(&mut ui, &at(Some(("2", "b"))));
+        assert!(!ui.is_shown("servers") && ui.is_shown("plugin:p/b") && sent_pins(&actions).is_none());
+        ui.toggle_shown("servers", &mut Vec::new());
+        assert_eq!(asked(&run(&mut ui, &at(Some(("2", "b"))))), ["2"]);
+        // leaving closes it too, and the page on the bar
+        ui.page = Some(Card::Alts);
+        run(&mut ui, &at(None));
+        assert!(!ui.is_shown("servers") && ui.page.is_none());
     }
 
     #[test]

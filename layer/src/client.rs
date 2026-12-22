@@ -89,8 +89,10 @@ fn receive(message: ToPanel) {
         ToPanel::Config(config) => {
             panel::INPUT.set_hotkey(config.key);
             pace::configure(config.background_fps, config.anti_afk, config.hide_tab_out);
-            panel::set_pinned(config.pins.iter().any(|p| !p.hidden));
-            with(|d| d.config = Some(config));
+            with(|d| {
+                panel::set_pinned(config.pins.iter().any(|p| !p.hidden));
+                d.config = Some(config);
+            });
         }
         ToPanel::State(state) => with(|d| d.state = Some(Arc::new(state))),
         ToPanel::Servers(page) => with(|d| {

@@ -206,7 +206,9 @@ pub fn frame(extent: vk::Extent2D) -> Option<Frame> {
         sdl::want_text(false);
         return dump.map(|dump| Frame { ppp: 1.0, primitives: Vec::new(), textures: Deltas(Default::default()), dump: Some(dump) });
     }
-    if p.open && p.asked.elapsed().as_secs_f32() >= 1.0 {
+    // (what's pinned shows it too, and has to hear when you change servers)
+    let every = if p.open { 1.0 } else { 3.0 };
+    if (p.open || p.ui.shows_pins()) && p.asked.elapsed().as_secs_f32() >= every {
         client::send(&ToMace::State);
         p.asked = Instant::now();
     }
@@ -265,6 +267,14 @@ pub fn frame(extent: vk::Extent2D) -> Option<Frame> {
     let mut actions = Vec::new();
     let ui = &mut p.ui;
     let output = p.ctx.run_ui(raw, |root| actions = ui.show(root, progress, &data));
+    // pins that aren't shown here don't need drawing (unless Mace has just sent new ones)
+    let pinned = ui.shows_pins();
+    let seen = data.config.as_ref().map(|c| &c.pins);
+    client::with(|d| {
+        if d.config.as_ref().map(|c| &c.pins) == seen {
+            set_pinned(pinned);
+        }
+    });
     INPUT.set_hits(ui.hits.iter().map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]).collect());
     for command in &output.platform_output.commands {
         if let egui::OutputCommand::CopyText(text) = command {
